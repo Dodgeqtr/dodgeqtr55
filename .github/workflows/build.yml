@@ -34,9 +34,33 @@ jobs:
         with:
           fetch-depth: 0
 
-      # - name: Configure Visual Studio
-      #   shell: cmd
-      #   run: ./src/vs_config.cmd
+      # VS 2022 on windows-2022 ships MSBuild 17.14. The latest installed
+      # .NET 11 SDK is incompatible with this MSBuild and breaks WiX builds.
+      # SDK 10.0.1xx is the final feature band compatible with MSBuild 17.14.
+      - name: Install MSBuild-compatible .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.100'
+
+      - name: Pin SDK for the WiX build
+        shell: pwsh
+        run: |
+          # Preserve the NuGet MSBuild SDK mapping used by traversal projects.
+          # A minimal SDK-only global.json hides Microsoft.Build.Traversal.
+          $global = @{
+            'msbuild-sdks' = @{
+              'MSTest.Sdk' = '3.8.3'
+              'Microsoft.Build.Traversal' = '4.1.82'
+              'Microsoft.Build.NoTargets' = '3.5.6'
+            }
+            sdk = @{
+              version = '10.0.100'
+              rollForward = 'latestPatch'
+              allowPrerelease = $false
+            }
+          }
+          $global | ConvertTo-Json -Depth 5 | Set-Content -Path global.json -Encoding utf8
+          dotnet --version
 
       - name: Install sign tool
         if: ${{ env.SignBuild == 'true' }}

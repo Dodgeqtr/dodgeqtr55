@@ -9,5 +9,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
-    - name: Verify Architecture
-      run: echo "Sovereign Repository Architecture Verified"
+    - name: Validate WiX workflow contract
+      shell: python
+      run: |
+        from pathlib import Path
+        import re
+        root = Path(".github/workflows")
+        build = (root / "build.yml").read_text()
+        report = (root / "test-report.yml").read_text()
+        name = re.search(r"^name: (.+)$", build, re.M).group(1)
+        assert f"workflows: [ '{name}' ]" in report, "Test report trigger does not match build"
+        assert Path("src/build_official.cmd").is_file(), "Missing WiX build entry point"
+        assert "RuntimeTestsEnabled: true" in build, "Runtime tests must be enabled"
+        assert "run: ./src/build_official.cmd" in build, "Missing actual build command"
