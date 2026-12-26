@@ -34,3 +34,4 @@ jobs:
         assert "20GB" in build and "18GB" in build and "3GB" in build, "Missing measured disk preflight"
         assert "NuGetAudit: 'true'" in build and "NuGetAuditMode: all" in build and "NuGetAuditLevel: low" in build, "Missing dependency audit settings"
         assert "MSBUILDDISABLENODEREUSE: '1'" in build, "Missing process-local node reuse fix"
+        assert "if: " + chr(36) + "{{ github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == github.event.repository.default_branch }}" in report, "Privileged reporting must be restricted to default-branch pushes in this repository"
