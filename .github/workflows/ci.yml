@@ -46,6 +46,11 @@ jobs:
         assert 'set "TEMP=%WIX_CI_TEST_TEMP%"' in build and 'set "TMP=%WIX_CI_TEST_TEMP%"' in build and "Build .NET Framework temp" in build, "Build child temp is not explicitly verified"
         assert "Report build volume space after test execution" in build and '%WIX_CI_TEST_TEMP%\\*.log' in build, "Missing relocated temp logs and disk evidence"
         assert "WIX_ORIGINAL_LOG_EXIT=%errorlevel%" in build and "test_burn_relocated_%GITHUB_RUN_ID%.zip" in build and "exit /b %WIX_RELOCATED_LOG_EXIT%" in build, "Missing independent original/relocated log archive results"
+        assert "WIX_CI_BURN_RUNTIME_TEMP" in build and "Burn runtime control requires 5 GiB free" in build, "Missing measured same-volume Burn runtime control"
+        assert "test_burn_runtime_%GITHUB_RUN_ID%.zip" in build and "exit /b %WIX_BURN_RUNTIME_LOG_EXIT%" in build, "Missing independent Burn runtime log archive"
+        burn = Path("src/test/burn/test_burn.cmd").read_text(encoding="utf-8")
+        assert burn.index("msbuild -Restore TestData") < burn.index('set "TEMP=%WIX_CI_BURN_RUNTIME_TEMP%"') < burn.index("dotnet test -c"), "Burn runtime TEMP control must not change fixture builds or skip tests"
+        assert 'set "TMP=%WIX_CI_BURN_RUNTIME_TEMP%"' in burn and "Actual Burn runtime temp:" in burn and "github-hosted" in burn, "Missing hosted-only runtime TEMP verification"
         assert "wix-sdk-probe-" in build and "Set-Content (Join-Path $sdkProbe 'global.json')" in build and "Set-Content global.json -Encoding" not in build, "SDK probe must not precreate repository global.json"
         assert "0670796cbd89778eb8936cacc3e3cebaae492a72" in build and "8c7432e50072e009353ea5f2c956ccf453476f71" in build, "Missing exact authentic tag provenance"
         assert "fetch --no-tags https://github.com/wixtoolset/wix.git" in build and "git merge-base --is-ancestor $tagCommit HEAD" in build, "Missing read-only upstream fetch or ancestry verification"

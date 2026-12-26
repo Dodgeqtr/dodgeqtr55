@@ -181,6 +181,24 @@ jobs:
           Write-Host ("Selected test temp {0} on {1}: {2:N1} GiB free ({3})" -f $actualTemp, $tempDrive.Name, ($tempDrive.AvailableFreeSpace / 1GB), $tempDrive.DriveFormat)
           "WIX_CI_TEST_TEMP=$testTemp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
+          # Burn's running cached bundle cannot be renamed across volumes.
+          # Control the runtime test only on the default package-cache volume;
+          # keep builds, SDK/CAB tests, and NuGet on the measured runner volume.
+          $machineCacheDrive = [IO.Path]::GetPathRoot([Environment]::GetFolderPath('CommonApplicationData'))
+          $userCacheDrive = [IO.Path]::GetPathRoot([Environment]::GetFolderPath('LocalApplicationData'))
+          $originalTempDrive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($originalTemp))
+          if ($originalTempDrive.DriveFormat -ne 'NTFS' -or
+              $originalTempDrive.Name -ne $machineCacheDrive -or
+              $originalTempDrive.Name -ne $userCacheDrive -or
+              $originalTempDrive.AvailableFreeSpace -lt 5GB) {
+            throw 'Burn runtime control requires 5 GiB free on the original NTFS default package-cache volume.'
+          }
+          $burnRuntimeTemp = Join-Path $originalTemp ('wix-burn-runtime-' + [Guid]::NewGuid().ToString('N'))
+          if (Test-Path -LiteralPath $burnRuntimeTemp) { throw 'Unexpected existing Burn runtime test temp path.' }
+          New-Item -ItemType Directory -Path $burnRuntimeTemp | Out-Null
+          "WIX_CI_BURN_RUNTIME_TEMP=$burnRuntimeTemp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host ("Burn runtime control temp {0} on {1}: {2:N1} GiB free" -f $burnRuntimeTemp, $originalTempDrive.Name, ($originalTempDrive.AvailableFreeSpace / 1GB))
+
           # Framework-dependent net10.0/win-x86 TestExe is used by Burn fixtures.
           # setup-dotnet sets generic DOTNET_ROOT to x64; apphost must use the
           # architecture-specific root instead. Keep the x64 SDK and PATH unchanged.
@@ -328,6 +346,8 @@ jobs:
           echo %VCToolsVersion% | findstr /b /l "14.44." >nul || exit /b 1
           if not defined WIX_CI_TEST_TEMP exit /b 1
           if not exist "%WIX_CI_TEST_TEMP%" exit /b 1
+          if not defined WIX_CI_BURN_RUNTIME_TEMP exit /b 1
+          if not exist "%WIX_CI_BURN_RUNTIME_TEMP%" exit /b 1
           if not defined WIX_CI_DOTNET_X86_ROOT exit /b 1
           if not exist "%WIX_CI_DOTNET_X86_ROOT%\dotnet.exe" exit /b 1
           set "DOTNET_ROOT_X86=%WIX_CI_DOTNET_X86_ROOT%"
@@ -352,7 +372,7 @@ jobs:
         if: ${{ !cancelled() }}
         shell: pwsh
         run: |
-          $paths = @((Get-Location).Path, $env:NUGET_PACKAGES, $env:WIX_CI_TEST_TEMP, [IO.Path]::GetTempPath())
+          $paths = @((Get-Location).Path, $env:NUGET_PACKAGES, $env:WIX_CI_TEST_TEMP, $env:WIX_CI_BURN_RUNTIME_TEMP, [IO.Path]::GetTempPath())
           foreach ($path in ($paths | Where-Object { $_ })) {
             $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($path))
             Write-Host ("Path {0}: {1:N1} GiB free on {2} ({3})" -f $path, ($drive.AvailableFreeSpace / 1GB), $drive.Name, $drive.DriveFormat)
@@ -373,6 +393,7 @@ jobs:
         run: |
           set "WIX_ORIGINAL_LOG_EXIT=0"
           set "WIX_RELOCATED_LOG_EXIT=0"
+          set "WIX_BURN_RUNTIME_LOG_EXIT=0"
           7z a "build\logs\test_burn_%GITHUB_RUN_ID%.zip" "%TEMP%\*.log" "%TEMP%\..\*.log"
           set "WIX_ORIGINAL_LOG_EXIT=%errorlevel%"
           if not defined WIX_CI_TEST_TEMP goto :wix_logs_done
@@ -383,9 +404,18 @@ jobs:
           :wix_logs_none
           echo No top-level integration logs in relocated test temp.
           :wix_logs_done
-          echo Original log archive exit: %WIX_ORIGINAL_LOG_EXIT%; relocated archive exit: %WIX_RELOCATED_LOG_EXIT%
+          if not defined WIX_CI_BURN_RUNTIME_TEMP goto :wix_runtime_logs_done
+          if not exist "%WIX_CI_BURN_RUNTIME_TEMP%\*.log" goto :wix_runtime_logs_none
+          7z a "build\logs\test_burn_runtime_%GITHUB_RUN_ID%.zip" "%WIX_CI_BURN_RUNTIME_TEMP%\*.log"
+          set "WIX_BURN_RUNTIME_LOG_EXIT=%errorlevel%"
+          goto :wix_runtime_logs_done
+          :wix_runtime_logs_none
+          echo No top-level integration logs in Burn runtime control temp.
+          :wix_runtime_logs_done
+          echo Original log archive exit: %WIX_ORIGINAL_LOG_EXIT%; relocated archive exit: %WIX_RELOCATED_LOG_EXIT%; runtime archive exit: %WIX_BURN_RUNTIME_LOG_EXIT%
           if not "%WIX_ORIGINAL_LOG_EXIT%"=="0" exit /b %WIX_ORIGINAL_LOG_EXIT%
-          exit /b %WIX_RELOCATED_LOG_EXIT%
+          if not "%WIX_RELOCATED_LOG_EXIT%"=="0" exit /b %WIX_RELOCATED_LOG_EXIT%
+          exit /b %WIX_BURN_RUNTIME_LOG_EXIT%
 
       - name: Export Application event log
         if: ${{ !cancelled() }}
