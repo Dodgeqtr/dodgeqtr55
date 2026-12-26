@@ -88,6 +88,11 @@ namespace WixToolset.Data
             return Message(null, Ids.CabExtractionFailed, "Failed to extract cab '{0}' from merge module '{1}' to directory '{2}'. This is most likely due to a lack of available disk space on the destination drive.", cabName, mergeModulePath, directoryName);
         }
 
+        public static Message CabExtractionFailed(string cabName, string mergeModulePath, string directoryName, string extractionError)
+        {
+            return Message(null, Ids.CabExtractionFailed, "Failed to extract cab '{0}' from merge module '{1}' to directory '{2}'. Extraction error: {3}", cabName, mergeModulePath, directoryName, extractionError);
+        }
+
         public static Message CabFileDoesNotExist(string cabName, string mergeModulePath, string directoryName)
         {
             return Message(null, Ids.CabFileDoesNotExist, "Attempted to extract cab '{0}' from merge module '{1}' to directory '{2}'. The cab file was not found. This usually means that you have a merge module without a cabinet inside it.", cabName, mergeModulePath, directoryName);

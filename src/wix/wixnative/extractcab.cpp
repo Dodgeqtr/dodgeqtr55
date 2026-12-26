@@ -26,7 +26,7 @@ HRESULT ExtractCabCommand(
     ConsoleExitOnFailure(hr, CONSOLE_COLOR_RED, "failed to initialize cabinet: %ls", wzCabPath);
 
     hr = CabExtract(wzCabPath, L"*", wzOutputFolder, ProgressCallback, NULL, 0);
-    ExitOnFailure(hr, "failed to compress files into cabinet: %ls", wzCabPath);
+    ConsoleExitOnFailure(hr, CONSOLE_COLOR_RED, "failed to extract files from cabinet: %ls", wzCabPath);
 
 LExit:
     CabUninitialize();

@@ -102,6 +102,24 @@ namespace WixToolsetTest.CoreNative
         }
 
         [Fact]
+        public void InvalidCabinetReportsNativeExtractionError()
+        {
+            using (var fs = new DisposableFileSystem())
+            {
+                var folder = fs.GetFolder(true);
+                var invalidCabinet = Path.Combine(folder, "invalid cab.cab");
+                File.WriteAllText(invalidCabinet, "synthetic invalid cabinet");
+                var output = fs.GetFolder(true);
+                var exception = Assert.ThrowsAny<Exception>(() => new Cabinet(invalidCabinet).Extract(output));
+                var nativeError = Assert.IsType<System.ComponentModel.Win32Exception>(exception.InnerException);
+                Assert.NotEqual(0, nativeError.NativeErrorCode);
+                Assert.Contains($"wixnative.exe failed with error code: {nativeError.NativeErrorCode}", exception.Message);
+                Assert.Contains("failed to extract files from cabinet", exception.Message);
+                Assert.Empty(Directory.EnumerateFiles(output));
+            }
+        }
+
+        [Fact]
         public void IntegrationTest()
         {
             using (var fs = new DisposableFileSystem())
