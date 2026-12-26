@@ -9,5 +9,28 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
-    - name: Verify Architecture
-      run: echo "Sovereign Repository Architecture Verified"
+    - name: Validate WiX workflow contract (static; real Windows build is separate)
+      shell: python
+      run: |
+        from pathlib import Path
+        import json
+        import re
+
+        root = Path(".github/workflows")
+        build = (root / "build.yml").read_text(encoding="utf-8")
+        report = (root / "test-report.yml").read_text(encoding="utf-8")
+        template = json.loads(Path("src/internal/SetBuildNumber/global.json.pp").read_text(encoding="utf-8"))
+        name = re.search(r"^name: (.+)$", build, re.M).group(1)
+        assert f"workflows: [ '{name}' ]" in report, "Test report trigger does not match build"
+        assert Path("src/build_official.cmd").is_file(), "Missing WiX build entry point"
+        assert "RuntimeTestsEnabled: true" in build, "Runtime tests must be enabled on disposable hosted VM"
+        assert r"call src\build_official.cmd" in build, "Missing actual build command"
+        assert "runs-on: windows-2025-vs2026" in build, "Missing documented VS18 hosted image"
+        assert "RUNNER_ENVIRONMENT" in build and "github-hosted" in build, "Missing disposable VM preflight"
+        assert template["sdk"] == {"allowPrerelease": False, "version": "10.0.405", "rollForward": "latestPatch"}, "SDK template mismatch"
+        assert "dotnet-version: '10.0.405'" in build, "Hosted SDK feature band mismatch"
+        assert "Microsoft.VisualStudio.Component.VC.14.44.17.14.x86.x64" in build, "Missing toolchain preflight"
+        assert r"atlmfc\include\atlbase.h" in build and r"atlmfc\lib\x86\atls.lib" in build and r"atlmfc\lib\x64\atls.lib" in build, "Missing exact ATL checks"
+        assert "20GB" in build and "18GB" in build and "3GB" in build, "Missing measured disk preflight"
+        assert "NuGetAudit: 'true'" in build and "NuGetAuditMode: all" in build and "NuGetAuditLevel: low" in build, "Missing dependency audit settings"
+        assert "MSBUILDDISABLENODEREUSE: '1'" in build, "Missing process-local node reuse fix"

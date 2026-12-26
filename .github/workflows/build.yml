@@ -16,11 +16,16 @@ env:
   DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
   DOTNET_CLI_TELEMETRY_OPTOUT: true
   NUGET_XMLDOC_MODE: skip
+  NuGetAudit: 'true'
+  NuGetAuditMode: all
+  NuGetAuditLevel: low
+  MSBUILDDISABLENODEREUSE: '1'
 
 jobs:
   build:
     name: Build
-    runs-on: windows-2022
+    # Current documented VS18 image; preflight below fails closed if it changes or is unavailable.
+    runs-on: windows-2025-vs2026
     env:
       RepoOrg: ${{ github.repository_owner }}
       SignBuild: ${{ github.repository_owner == 'wixtoolset' && startsWith(github.ref, 'refs/tags/v') }}
@@ -34,9 +39,67 @@ jobs:
         with:
           fetch-depth: 0
 
-      # - name: Configure Visual Studio
-      #   shell: cmd
-      #   run: ./src/vs_config.cmd
+      - name: Install supported .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.405'
+
+      - name: Verify disposable Windows build prerequisites
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') {
+            throw 'Runtime integration tests require a disposable GitHub-hosted Windows VM.'
+          }
+
+          # Exact fresh local build used 18.385 GiB logical repo+NuGet files.
+          # This is not peak/allocated space; keep headroom and do not remove fixtures.
+          $cache = Join-Path $env:RUNNER_TEMP 'wix-nuget-packages'
+          $workspaceDrive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot((Get-Location).Path))
+          $cacheDrive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($cache))
+          if ($workspaceDrive.DriveFormat -ne 'NTFS') {
+            throw 'WiX runtime integration has not been verified on this workspace filesystem; NTFS required.'
+          }
+          Write-Host ("Workspace {0}: {1:N1} GiB free; cache {2}: {3:N1} GiB free" -f $workspaceDrive.Name, ($workspaceDrive.AvailableFreeSpace / 1GB), $cacheDrive.Name, ($cacheDrive.AvailableFreeSpace / 1GB))
+          if ($workspaceDrive.Name -eq $cacheDrive.Name) {
+            if ($workspaceDrive.AvailableFreeSpace -lt 20GB) {
+              throw 'Insufficient disk for complete WiX build: require at least 20 GiB free on shared workspace/cache volume.'
+            }
+          } elseif ($workspaceDrive.AvailableFreeSpace -lt 18GB -or $cacheDrive.AvailableFreeSpace -lt 3GB) {
+            throw 'Insufficient disk for complete WiX build: require at least 18 GiB workspace and 3 GiB separate cache.'
+          }
+          "NUGET_PACKAGES=$cache" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          $vswhere = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (!(Test-Path $vswhere)) { throw 'Visual Studio installer discovery tool missing.' }
+          $paths = @(& $vswhere -products '*' -latest -version '[18.0,19.0)' -requires Microsoft.Component.MSBuild Microsoft.VisualStudio.Component.VC.14.44.17.14.x86.x64 -property installationPath)
+          if ($LASTEXITCODE -ne 0 -or $paths.Count -ne 1 -or !(Test-Path $paths[0])) {
+            throw 'Required VS18, MSBuild and MSVC 14.44 x86/x64 toolchain unavailable.'
+          }
+          $vs = $paths[0].Trim()
+          $toolsets = @(Get-ChildItem (Join-Path $vs 'VC\Tools\MSVC') -Directory | Where-Object Name -Like '14.44.*')
+          $atl = @($toolsets | Where-Object {
+            (Test-Path (Join-Path $_.FullName 'atlmfc\include\atlbase.h')) -and
+            (Test-Path (Join-Path $_.FullName 'atlmfc\lib\x86\atls.lib')) -and
+            (Test-Path (Join-Path $_.FullName 'atlmfc\lib\x64\atls.lib'))
+          })
+          if ($atl.Count -eq 0) {
+            throw 'MSVC 14.44 x86/x64 ATL is missing; provision Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL on a compatible disposable runner.'
+          }
+          "WIX_CI_VSINSTALLDIR=$vs" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          # Preserve the existing SDK mappings; build_init generates the real WiX SDK version.
+          $seed = Get-Content src/internal/SetBuildNumber/global.json.pp -Raw | ConvertFrom-Json -AsHashtable
+          if ($seed.sdk.version -ne '10.0.405' -or $seed.sdk.rollForward -ne 'latestPatch' -or $seed.sdk.allowPrerelease -ne $false) {
+            throw 'WiX SDK template and CI feature band disagree.'
+          }
+          [void]$seed['msbuild-sdks'].Remove('WixToolset.Sdk')
+          $seed | ConvertTo-Json -Depth 8 | Set-Content global.json -Encoding utf8
+          $sdk = (& dotnet --version).Trim()
+          if ($LASTEXITCODE -ne 0 -or $sdk -notmatch '^10\.0\.4\d\d$' -or [version]$sdk -lt [version]'10.0.405') {
+            throw "Incompatible .NET SDK: $sdk"
+          }
+          Write-Host "Verified SDK $sdk, VS18 at $vs and ATL toolchain availability."
 
       - name: Install sign tool
         if: ${{ env.SignBuild == 'true' }}
@@ -65,7 +128,15 @@ jobs:
 
       - name: Build wix7
         shell: cmd
-        run: ./src/build_official.cmd
+        run: |
+          call "%WIX_CI_VSINSTALLDIR%\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64 -vcvars_ver=14.44 || exit /b
+          if not exist "%VCToolsInstallDir%atlmfc\include\atlbase.h" exit /b 1
+          if not exist "%VCToolsInstallDir%atlmfc\lib\x86\atls.lib" exit /b 1
+          if not exist "%VCToolsInstallDir%atlmfc\lib\x64\atls.lib" exit /b 1
+          echo Selected MSVC: %VCToolsVersion%
+          echo %VCToolsVersion% | findstr /b /l "14.44." >nul || exit /b 1
+          call src\build_official.cmd
+          exit /b %errorlevel%
         env:
           RuntimeTestsEnabled: true
           SigningKeyVaultUri:  ${{ env.SignBuild == 'true' && secrets.WIX_SIGNING_VAULTURI || '' }}
