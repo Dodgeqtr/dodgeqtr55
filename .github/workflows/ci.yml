@@ -45,3 +45,4 @@ jobs:
         assert "wix-synthetic-write-check.txt" in build and "Synthetic temp probe cleanup failed" in build, "Missing bounded temp write/read/delete test"
         assert 'set "TEMP=%WIX_CI_TEST_TEMP%"' in build and 'set "TMP=%WIX_CI_TEST_TEMP%"' in build and "Build .NET Framework temp" in build, "Build child temp is not explicitly verified"
         assert "Report build volume space after test execution" in build and '%WIX_CI_TEST_TEMP%\\*.log' in build, "Missing relocated temp logs and disk evidence"
+        assert "WIX_ORIGINAL_LOG_EXIT=%errorlevel%" in build and "test_burn_relocated_%GITHUB_RUN_ID%.zip" in build and "exit /b %WIX_RELOCATED_LOG_EXIT%" in build, "Missing independent original/relocated log archive results"

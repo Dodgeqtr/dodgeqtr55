@@ -266,8 +266,21 @@ jobs:
         if: ${{ !cancelled() }}
         shell: cmd
         run: |
-          7z a "build\logs\test_burn_%GITHUB_RUN_ID%.zip" "%TEMP%\*.log" "%TEMP%\..\*.log" || exit /b
-          if defined WIX_CI_TEST_TEMP if exist "%WIX_CI_TEST_TEMP%\*.log" 7z a "build\logs\test_burn_%GITHUB_RUN_ID%.zip" "%WIX_CI_TEST_TEMP%\*.log" || exit /b
+          set "WIX_ORIGINAL_LOG_EXIT=0"
+          set "WIX_RELOCATED_LOG_EXIT=0"
+          7z a "build\logs\test_burn_%GITHUB_RUN_ID%.zip" "%TEMP%\*.log" "%TEMP%\..\*.log"
+          set "WIX_ORIGINAL_LOG_EXIT=%errorlevel%"
+          if not defined WIX_CI_TEST_TEMP goto :wix_logs_done
+          if not exist "%WIX_CI_TEST_TEMP%\*.log" goto :wix_logs_none
+          7z a "build\logs\test_burn_relocated_%GITHUB_RUN_ID%.zip" "%WIX_CI_TEST_TEMP%\*.log"
+          set "WIX_RELOCATED_LOG_EXIT=%errorlevel%"
+          goto :wix_logs_done
+          :wix_logs_none
+          echo No top-level integration logs in relocated test temp.
+          :wix_logs_done
+          echo Original log archive exit: %WIX_ORIGINAL_LOG_EXIT%; relocated archive exit: %WIX_RELOCATED_LOG_EXIT%
+          if not "%WIX_ORIGINAL_LOG_EXIT%"=="0" exit /b %WIX_ORIGINAL_LOG_EXIT%
+          exit /b %WIX_RELOCATED_LOG_EXIT%
 
       - name: Export Application event log
         if: ${{ !cancelled() }}
