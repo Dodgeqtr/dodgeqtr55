@@ -44,7 +44,8 @@ jobs:
         with:
           dotnet-version: '10.0.405'
 
-      - name: Verify disposable Windows build prerequisites
+      - name: Verify and provision disposable Windows build prerequisites
+        timeout-minutes: 15
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -83,8 +84,64 @@ jobs:
             (Test-Path (Join-Path $_.FullName 'atlmfc\lib\x86\atls.lib')) -and
             (Test-Path (Join-Path $_.FullName 'atlmfc\lib\x64\atls.lib'))
           })
+          $component = 'Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL'
+          Write-Host "ATL toolsets before provisioning: $($atl.Count)"
           if ($atl.Count -eq 0) {
-            throw 'MSVC 14.44 x86/x64 ATL is missing; provision Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL on a compatible disposable runner.'
+            # Modify only the selected VS18 instance on this ephemeral runner.
+            $instances = @(& $vswhere -products '*' -latest -version '[18.0,19.0)' -requires Microsoft.Component.MSBuild Microsoft.VisualStudio.Component.VC.14.44.17.14.x86.x64 -format json | ConvertFrom-Json)
+            if ($LASTEXITCODE -ne 0 -or $instances.Count -ne 1 -or $instances[0].installationPath -ne $vs -or $instances[0].instanceId -notmatch '^[a-fA-F0-9]{8}$') {
+              throw 'Cannot verify exact selected VS18 instance.'
+            }
+            $instanceId = $instances[0].instanceId
+            $catalog = Join-Path $env:ProgramData "Microsoft\VisualStudio\Packages\_Instances\$instanceId\catalog.json"
+            if (!(Test-Path -LiteralPath $catalog -PathType Leaf)) {
+              throw 'Selected instance catalog unavailable; ATL provisioning not attempted.'
+            }
+            $package = @((Get-Content -LiteralPath $catalog -Raw | ConvertFrom-Json).packages | Where-Object { $_.id -eq $component -and $_.type -eq 'Component' })
+            if ($package.Count -ne 1) { throw 'Exact ATL component absent or ambiguous in selected VS catalog.' }
+            $setup = Join-Path (Split-Path -Parent $vswhere) 'setup.exe'
+            if (!(Test-Path -LiteralPath $setup -PathType Leaf)) { throw 'Installed Visual Studio setup.exe unavailable.' }
+            $signature = Get-AuthenticodeSignature -LiteralPath $setup
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -ne 'Microsoft Corporation') {
+              throw 'Visual Studio installer signature is not valid Microsoft Corporation.'
+            }
+            $alreadyInstalled = @(& $vswhere -products '*' -version '[18.0,19.0)' -requires $component -property instanceId)
+            if ($LASTEXITCODE -ne 0 -or $instanceId -in $alreadyInstalled) {
+              throw 'ATL registered but files missing, or component status cannot be verified.'
+            }
+            if ((Get-Process -Name 'setup','vs_installer','vs_installershell' -ErrorAction SilentlyContinue | Measure-Object).Count -gt 0) {
+              throw 'Another installer is active; refusing concurrent installation.'
+            }
+            if ($vs.Contains('"')) { throw 'Unexpected quoting in selected VS path.' }
+            Write-Host "Provisioning catalog component $component $($package[0].version) on instance $instanceId only."
+            $arguments = @('modify', '--installPath', ('"' + $vs + '"'), '--add', $component, '--quiet', '--norestart', '--noUpdateInstaller')
+            $install = Start-Process -FilePath $setup -ArgumentList $arguments -Wait -PassThru
+            Write-Host "ATL installer exit code: $($install.ExitCode)"
+            if ($install.ExitCode -ne 0) { throw 'ATL provision did not complete without restart/update; refusing to build.' }
+            $verified = @(& $vswhere -products '*' -version '[18.0,19.0)' -requires $component -property instanceId)
+            if ($LASTEXITCODE -ne 0 -or $instanceId -notin $verified) { throw 'Exact ATL component not registered after installer.' }
+            $toolsets = @(Get-ChildItem (Join-Path $vs 'VC\Tools\MSVC') -Directory | Where-Object Name -Like '14.44.*')
+            $atl = @($toolsets | Where-Object {
+              (Test-Path (Join-Path $_.FullName 'atlmfc\include\atlbase.h')) -and
+              (Test-Path (Join-Path $_.FullName 'atlmfc\lib\x86\atls.lib')) -and
+              (Test-Path (Join-Path $_.FullName 'atlmfc\lib\x64\atls.lib'))
+            })
+            if ($atl.Count -eq 0) { throw 'Physical ATL x86/x64 headers/libraries still missing.' }
+            # Installer may consume disk; enforce the original thresholds again.
+            $workspaceDrive = [IO.DriveInfo]::new($workspaceDrive.Name)
+            $cacheDrive = [IO.DriveInfo]::new($cacheDrive.Name)
+            if ($workspaceDrive.Name -eq $cacheDrive.Name) {
+              if ($workspaceDrive.AvailableFreeSpace -lt 20GB) { throw 'Insufficient shared disk after ATL provisioning.' }
+            } elseif ($workspaceDrive.AvailableFreeSpace -lt 18GB -or $cacheDrive.AvailableFreeSpace -lt 3GB) {
+              throw 'Insufficient separate workspace/cache disk after ATL provisioning.'
+            }
+          }
+          Write-Host "ATL toolsets after provisioning: $($atl.Count)"
+          foreach ($toolset in $atl) {
+            foreach ($relative in @('atlmfc\include\atlbase.h','atlmfc\lib\x86\atls.lib','atlmfc\lib\x64\atls.lib')) {
+              $file = Join-Path $toolset.FullName $relative
+              Write-Host "$file SHA256 $((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash)"
+            }
           }
           "WIX_CI_VSINSTALLDIR=$vs" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 

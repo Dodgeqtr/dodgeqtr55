@@ -35,3 +35,8 @@ jobs:
         assert "NuGetAudit: 'true'" in build and "NuGetAuditMode: all" in build and "NuGetAuditLevel: low" in build, "Missing dependency audit settings"
         assert "MSBUILDDISABLENODEREUSE: '1'" in build, "Missing process-local node reuse fix"
         assert "if: " + chr(36) + "{{ github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == github.event.repository.default_branch }}" in report, "Privileged reporting must be restricted to default-branch pushes in this repository"
+        assert "timeout-minutes: 15" in build and "Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL" in build, "Missing bounded exact ATL provisioning"
+        assert "Get-AuthenticodeSignature -LiteralPath $setup" in build and "Microsoft Corporation" in build, "Missing signed installer verification"
+        assert "'modify', '--installPath', ('" + chr(34) + "' + $vs + '" + chr(34) + "'), '--add', $component, '--quiet', '--norestart', '--noUpdateInstaller'" in build, "Installer arguments broadened or changed"
+        assert "instanceId -notin $verified" in build and "Physical ATL x86/x64 headers/libraries still missing" in build, "Missing post-install validation"
+        assert "Insufficient shared disk after ATL provisioning" in build and "Insufficient separate workspace/cache disk after ATL provisioning" in build, "Missing post-install disk guard"
