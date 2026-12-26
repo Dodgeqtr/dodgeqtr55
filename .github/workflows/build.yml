@@ -181,16 +181,48 @@ jobs:
           Write-Host ("Selected test temp {0} on {1}: {2:N1} GiB free ({3})" -f $actualTemp, $tempDrive.Name, ($tempDrive.AvailableFreeSpace / 1GB), $tempDrive.DriveFormat)
           "WIX_CI_TEST_TEMP=$testTemp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-          # Preserve the existing SDK mappings; build_init generates the real WiX SDK version.
+          # Probe the pinned SDK in a separate disposable directory. Never create
+          # repository global.json before SomeVer: its incremental template target
+          # skips outputs newer than their input templates.
+          if (Test-Path -LiteralPath global.json) {
+            throw 'Unexpected repository global.json before authentic version generation.'
+          }
           $seed = Get-Content src/internal/SetBuildNumber/global.json.pp -Raw | ConvertFrom-Json -AsHashtable
           if ($seed.sdk.version -ne '10.0.405' -or $seed.sdk.rollForward -ne 'latestPatch' -or $seed.sdk.allowPrerelease -ne $false) {
             throw 'WiX SDK template and CI feature band disagree.'
           }
           [void]$seed['msbuild-sdks'].Remove('WixToolset.Sdk')
-          $seed | ConvertTo-Json -Depth 8 | Set-Content global.json -Encoding utf8
-          $sdk = (& dotnet --version).Trim()
-          if ($LASTEXITCODE -ne 0 -or $sdk -notmatch '^10\.0\.4\d\d$' -or [version]$sdk -lt [version]'10.0.405') {
-            throw "Incompatible .NET SDK: $sdk"
+          $sdkProbe = Join-Path $tempRoot ('wix-sdk-probe-' + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $sdkProbe | Out-Null
+          $seed | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $sdkProbe 'global.json') -Encoding utf8
+          Push-Location $sdkProbe
+          try {
+            $sdk = (& dotnet --version).Trim()
+            if ($LASTEXITCODE -ne 0 -or $sdk -notmatch '^10\.0\.4\d\d$' -or [version]$sdk -lt [version]'10.0.405') {
+              throw "Incompatible .NET SDK: $sdk"
+            }
+          } finally {
+            Pop-Location
+          }
+
+          # This fork has no v6.0.0 tag. Fetch only the genuine upstream annotated
+          # object into this disposable checkout; never create a remote/release tag.
+          if ($env:RepoOrg -ne 'wixtoolset') {
+            $tagRef = 'refs/tags/v6.0.0'
+            $tagObject = '0670796cbd89778eb8936cacc3e3cebaae492a72'
+            $tagCommit = '8c7432e50072e009353ea5f2c956ccf453476f71'
+            & git show-ref --verify --quiet $tagRef
+            if ($LASTEXITCODE -eq 1) {
+              & git -c 'http.https://github.com/.extraheader=' fetch --no-tags https://github.com/wixtoolset/wix.git ($tagRef + ':' + $tagRef)
+              if ($LASTEXITCODE -ne 0) { throw 'Unable to fetch authentic upstream tag.' }
+            } elseif ($LASTEXITCODE -ne 0) { throw 'Cannot inspect local tag reference.' }
+            $actualTag = (& git rev-parse $tagRef).Trim()
+            if ($LASTEXITCODE -ne 0 -or $actualTag -ne $tagObject) { throw 'Upstream tag object mismatch.' }
+            $actualCommit = (& git rev-parse ($tagRef + '^{}')).Trim()
+            if ($LASTEXITCODE -ne 0 -or $actualCommit -ne $tagCommit) { throw 'Upstream tag peeled commit mismatch.' }
+            & git merge-base --is-ancestor $tagCommit HEAD
+            if ($LASTEXITCODE -ne 0) { throw 'Authentic upstream tag is not an ancestor of the candidate.' }
+            Write-Host "Verified authentic upstream tag $actualTag, peeled $actualCommit, ancestor of HEAD."
           }
           Write-Host "Verified SDK $sdk, VS18 at $vs and ATL toolchain availability."
 
@@ -233,6 +265,9 @@ jobs:
           set "TEMP=%WIX_CI_TEST_TEMP%"
           set "TMP=%WIX_CI_TEST_TEMP%"
           powershell.exe -NoProfile -Command "$a=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([char]92); if ($a -ne $env:WIX_CI_TEST_TEMP) { exit 1 }; Write-Host ('Build .NET Framework temp: ' + $a)" || exit /b 1
+          if exist global.json exit /b 1
+          call src\build_init.cmd || exit /b 1
+          powershell.exe -NoProfile -Command "$ErrorActionPreference='Stop'; $g=Get-Content global.json -Raw | ConvertFrom-Json; [xml]$p=Get-Content build\SomeVerInfo.props -Raw; $v=$g.'msbuild-sdks'.'WixToolset.Sdk'; $pv=@($p.Project.PropertyGroup | ForEach-Object {$_.PackageVersion} | Where-Object {$_}); if (-not $v -or $pv.Count -ne 1 -or $v -ne $pv[0] -or $v -match '^0\.0\.0(?:-|$)' -or $v -match '\{') { throw 'Generated WixToolset.Sdk version does not match authentic SomeVer PackageVersion' }; if ($g.sdk.version -ne '10.0.405' -or $g.sdk.rollForward -ne 'latestPatch' -or $g.sdk.allowPrerelease -ne $false) { throw 'Generated SDK feature band mismatch' }; $sdk=(& dotnet --version).Trim(); if ($LASTEXITCODE -ne 0 -or $sdk -notmatch '^10\.0\.4\d\d$' -or [version]$sdk -lt [version]'10.0.405') { throw 'Actual build SDK feature band mismatch' }; Write-Host ('Generated WixToolset.Sdk: ' + $v + '; SDK: ' + $sdk)" || exit /b 1
           call src\build_official.cmd
           exit /b %errorlevel%
         env:

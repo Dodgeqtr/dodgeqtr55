@@ -46,3 +46,8 @@ jobs:
         assert 'set "TEMP=%WIX_CI_TEST_TEMP%"' in build and 'set "TMP=%WIX_CI_TEST_TEMP%"' in build and "Build .NET Framework temp" in build, "Build child temp is not explicitly verified"
         assert "Report build volume space after test execution" in build and '%WIX_CI_TEST_TEMP%\\*.log' in build, "Missing relocated temp logs and disk evidence"
         assert "WIX_ORIGINAL_LOG_EXIT=%errorlevel%" in build and "test_burn_relocated_%GITHUB_RUN_ID%.zip" in build and "exit /b %WIX_RELOCATED_LOG_EXIT%" in build, "Missing independent original/relocated log archive results"
+        assert "wix-sdk-probe-" in build and "Set-Content (Join-Path $sdkProbe 'global.json')" in build and "Set-Content global.json -Encoding" not in build, "SDK probe must not precreate repository global.json"
+        assert "0670796cbd89778eb8936cacc3e3cebaae492a72" in build and "8c7432e50072e009353ea5f2c956ccf453476f71" in build, "Missing exact authentic tag provenance"
+        assert "fetch --no-tags https://github.com/wixtoolset/wix.git" in build and "git merge-base --is-ancestor $tagCommit HEAD" in build, "Missing read-only upstream fetch or ancestry verification"
+        assert "Upstream tag object mismatch" in build and "Upstream tag peeled commit mismatch" in build, "Missing annotated tag verification"
+        assert r"call src\build_init.cmd" in build and "Generated WixToolset.Sdk version does not match authentic SomeVer PackageVersion" in build, "Missing genuine generated SDK version validation"
