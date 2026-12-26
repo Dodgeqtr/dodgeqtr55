@@ -211,11 +211,17 @@ jobs:
             $tagRef = 'refs/tags/v6.0.0'
             $tagObject = '0670796cbd89778eb8936cacc3e3cebaae492a72'
             $tagCommit = '8c7432e50072e009353ea5f2c956ccf453476f71'
-            & git show-ref --verify --quiet $tagRef
-            if ($LASTEXITCODE -eq 1) {
+            # Missing local ref is expected on this fork, regardless of host
+            # PowerShell native command error preference.
+            $tagStatus = & {
+              $PSNativeCommandUseErrorActionPreference = $false
+              & git show-ref --verify --quiet $tagRef
+              $LASTEXITCODE
+            }
+            if ($tagStatus -eq 1) {
               & git -c 'http.https://github.com/.extraheader=' fetch --no-tags https://github.com/wixtoolset/wix.git ($tagRef + ':' + $tagRef)
               if ($LASTEXITCODE -ne 0) { throw 'Unable to fetch authentic upstream tag.' }
-            } elseif ($LASTEXITCODE -ne 0) { throw 'Cannot inspect local tag reference.' }
+            } elseif ($tagStatus -ne 0) { throw 'Cannot inspect local tag reference.' }
             $actualTag = (& git rev-parse $tagRef).Trim()
             if ($LASTEXITCODE -ne 0 -or $actualTag -ne $tagObject) { throw 'Upstream tag object mismatch.' }
             $actualCommit = (& git rev-parse ($tagRef + '^{}')).Trim()

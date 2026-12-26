@@ -51,3 +51,4 @@ jobs:
         assert "fetch --no-tags https://github.com/wixtoolset/wix.git" in build and "git merge-base --is-ancestor $tagCommit HEAD" in build, "Missing read-only upstream fetch or ancestry verification"
         assert "Upstream tag object mismatch" in build and "Upstream tag peeled commit mismatch" in build, "Missing annotated tag verification"
         assert r"call src\build_init.cmd" in build and "Generated WixToolset.Sdk version does not match authentic SomeVer PackageVersion" in build, "Missing genuine generated SDK version validation"
+        assert "$PSNativeCommandUseErrorActionPreference = $false" in build and "$tagStatus -eq 1" in build and "$tagStatus -ne 0" in build, "Expected absent tag status must be handled in scoped native check"
