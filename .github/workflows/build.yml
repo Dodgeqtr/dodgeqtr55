@@ -181,6 +181,66 @@ jobs:
           Write-Host ("Selected test temp {0} on {1}: {2:N1} GiB free ({3})" -f $actualTemp, $tempDrive.Name, ($tempDrive.AvailableFreeSpace / 1GB), $tempDrive.DriveFormat)
           "WIX_CI_TEST_TEMP=$testTemp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
+          # Framework-dependent net10.0/win-x86 TestExe is used by Burn fixtures.
+          # setup-dotnet sets generic DOTNET_ROOT to x64; apphost must use the
+          # architecture-specific root instead. Keep the x64 SDK and PATH unchanged.
+          function Test-X86MicrosoftPe([string]$file) {
+            if (!(Test-Path -LiteralPath $file -PathType Leaf)) { return $false }
+            $stream = [IO.File]::OpenRead($file)
+            $reader = [IO.BinaryReader]::new($stream)
+            try {
+              if ($reader.ReadUInt16() -ne 0x5a4d) { return $false }
+              $stream.Position = 0x3c
+              $stream.Position = $reader.ReadInt32()
+              if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x014c) { return $false }
+            } finally {
+              $reader.Dispose()
+            }
+            $signature = Get-AuthenticodeSignature -LiteralPath $file
+            return ($signature.Status -eq 'Valid' -and $signature.SignerCertificate.Subject -match '(^|,\s*)O=Microsoft Corporation(,|$)')
+          }
+          function Test-X86DotnetRuntime([string]$root) {
+            $dotnetHost = Join-Path $root 'dotnet.exe'
+            $core = Join-Path $root 'shared\Microsoft.NETCore.App\10.0.16\coreclr.dll'
+            $fxrRoot = Join-Path $root 'host\fxr'
+            if (!(Test-Path -LiteralPath $fxrRoot -PathType Container)) { return $false }
+            $versions = @(Get-ChildItem -LiteralPath $fxrRoot -Directory)
+            # Avoid selecting an unverified preview/native host.
+            if (!$versions.Count -or @($versions | Where-Object Name -NotMatch '^\d+\.\d+\.\d+$').Count) { return $false }
+            $latest = $versions | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+            $fxr = Join-Path $latest.FullName 'hostfxr.dll'
+            if (!(Test-X86MicrosoftPe $dotnetHost) -or !(Test-X86MicrosoftPe $fxr) -or !(Test-X86MicrosoftPe $core)) { return $false }
+            $runtimes = @(& $dotnetHost --list-runtimes)
+            if ($LASTEXITCODE -ne 0) { return $false }
+            $expected = "Microsoft.NETCore.App 10.0.16 [$(Join-Path $root 'shared\Microsoft.NETCore.App')]"
+            return ($expected -in $runtimes)
+          }
+          $x86Root = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'dotnet'
+          if (!(Test-X86DotnetRuntime $x86Root)) {
+            # Official .NET 10.0.16 x86 runtime binary archive (SDK 10.0.405 runtime).
+            # https://builds.dotnet.microsoft.com/dotnet/release-metadata/10.0/releases.json
+            # No installer, machine change, PATH edit or x64 SDK replacement.
+            $x86Root = Join-Path $tempRoot ('wix-dotnet-x86-' + [Guid]::NewGuid().ToString('N'))
+            $archive = "$x86Root.zip"
+            if ((Test-Path -LiteralPath $x86Root) -or (Test-Path -LiteralPath $archive)) { throw 'Unexpected existing x86 runtime location.' }
+            $runtimeUrl = 'https://builds.dotnet.microsoft.com/dotnet/Runtime/10.0.16/dotnet-runtime-10.0.16-win-x86.zip'
+            $runtimeSha512 = '6d3b64c0d059c54f6515fe70fed11c2304f7e2c2492e81d5f9120b1352db27c18bf9eb5512f2cf8ea190258285f7d5bf80de27db80a87f27b58c6d9125e3594a'
+            Invoke-WebRequest -Uri $runtimeUrl -OutFile $archive -TimeoutSec 120
+            if ((Get-FileHash -LiteralPath $archive -Algorithm SHA512).Hash -ne $runtimeSha512) { throw 'Official x86 runtime SHA512 mismatch.' }
+            Expand-Archive -LiteralPath $archive -DestinationPath $x86Root
+            if (!(Test-X86DotnetRuntime $x86Root)) { throw 'Verified archive did not provide functional Microsoft-signed x86 .NET 10.0.16.' }
+            Write-Host 'Provisioned SHA512-verified disposable .NET 10.0.16 x86 runtime archive.'
+          }
+          $workspaceDrive = [IO.DriveInfo]::new($workspaceDrive.Name)
+          $cacheDrive = [IO.DriveInfo]::new($cacheDrive.Name)
+          if ($workspaceDrive.Name -eq $cacheDrive.Name) {
+            if ($workspaceDrive.AvailableFreeSpace -lt 22GB) { throw 'Insufficient shared disk after x86 runtime verification.' }
+          } elseif ($workspaceDrive.AvailableFreeSpace -lt 18GB -or $cacheDrive.AvailableFreeSpace -lt 5GB) {
+            throw 'Insufficient separate disk after x86 runtime verification.'
+          }
+          Write-Host "Verified native x86 .NET 10.0.16 runtime at $x86Root"
+          "WIX_CI_DOTNET_X86_ROOT=$x86Root" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
           # Probe the pinned SDK in a separate disposable directory. Never create
           # repository global.json before SomeVer: its incremental template target
           # skips outputs newer than their input templates.
@@ -268,6 +328,10 @@ jobs:
           echo %VCToolsVersion% | findstr /b /l "14.44." >nul || exit /b 1
           if not defined WIX_CI_TEST_TEMP exit /b 1
           if not exist "%WIX_CI_TEST_TEMP%" exit /b 1
+          if not defined WIX_CI_DOTNET_X86_ROOT exit /b 1
+          if not exist "%WIX_CI_DOTNET_X86_ROOT%\dotnet.exe" exit /b 1
+          set "DOTNET_ROOT_X86=%WIX_CI_DOTNET_X86_ROOT%"
+          set "DOTNET_ROOT(x86)=%WIX_CI_DOTNET_X86_ROOT%"
           set "TEMP=%WIX_CI_TEST_TEMP%"
           set "TMP=%WIX_CI_TEST_TEMP%"
           powershell.exe -NoProfile -Command "$a=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([char]92); if ($a -ne $env:WIX_CI_TEST_TEMP) { exit 1 }; Write-Host ('Build .NET Framework temp: ' + $a)" || exit /b 1
