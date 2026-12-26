@@ -1,4 +1,6 @@
 @setlocal
+@rem Child MSBuild nodes can retain redirected test output handles.
+@set MSBUILDDISABLENODEREUSE=1
 @pushd %~dp0
 
 @set _C=Debug

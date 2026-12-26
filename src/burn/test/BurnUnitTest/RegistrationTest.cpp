@@ -111,7 +111,7 @@ namespace Bootstrapper
                 Assert::True(Directory::Exists(cacheDirectory), "Cache directory didn't exist.");
                 Assert::True(File::Exists(Path::Combine(cacheDirectory, gcnew String(L"setup.exe"))), "Bundle exe wasn't cached.");
 
-                this->ValidateUninstallKeyString(L"InstallDate", DateTime::Now.ToString("yyyyMMdd"));
+                this->ValidateUninstallKeyString(L"InstallDate", DateTime::Now.ToString("yyyyMMdd", System::Globalization::CultureInfo::InvariantCulture));
                 this->ValidateUninstallKeyResume(Int32(BURN_RESUME_MODE_ACTIVE));
                 this->ValidateRunOnceKeyEntry(cacheExePath);
 

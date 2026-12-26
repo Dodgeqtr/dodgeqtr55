@@ -1,0 +1,18 @@
+<!-- Copyright (c) .NET Foundation and contributors. All rights reserved. Licensed under the Microsoft Reciprocal License. See LICENSE.TXT file in the project root for full license information. -->
+<!-- Runtime metadata verified against the official .NET 10 release manifest. The older .NET 6 fixture remains unchanged. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:netfx="http://wixtoolset.org/schemas/v4/wxs/netfx" xmlns:bal="http://wixtoolset.org/schemas/v4/wxs/bal">
+  <Fragment>
+    <netfx:DotNetCoreSearch Id="DESKTOPNETCORERUNTIME10_x86" RuntimeType="desktop" Platform="x86" MajorVersion="10" Variable="DESKTOPNETCORERUNTIME10_x86" />
+    <PackageGroup Id="DesktopNetCoreRuntime10016Redist_x86">
+      <ExePackage Id="DesktopNetCoreRuntime10016Redist_x86" InstallArguments="/install /quiet /log &quot;[DesktopNetCoreRuntime10016RedistLog_x86]&quot;" PerMachine="yes" DetectCondition="DESKTOPNETCORERUNTIME10_x86 &gt;= v10.0.16" Vital="yes" Permanent="yes" Protocol="burn" LogPathVariable="DesktopNetCoreRuntime10016RedistLog_x86" Cache="remove">
+        <ExePackagePayload Name="redist\windowsdesktop-runtime-10.0.16-win-x86.exe" DownloadUrl="https://builds.dotnet.microsoft.com/dotnet/WindowsDesktop/10.0.16/windowsdesktop-runtime-10.0.16-win-x86.exe" ProductName="Microsoft Windows Desktop Runtime 10.0.16 (x86)" Description="Microsoft Windows Desktop Runtime 10.0.16 (x86)" Hash="3ADF9D9441361E5CC1DC220AB89CC94CDF11A0EDFA81991A8C7F543DA555F6A30ED1F024CD873F70267B5D18E20C2AD22CA2833F39AA80AE40AFE571F377E91D" Size="55595352" Version="10.0.16.50000" />
+      </ExePackage>
+    </PackageGroup>
+  </Fragment>
+  <Fragment>
+    <PackageGroup Id="DesktopNetCoreRuntime10016Redist_x86AsPrereq">
+      <PackageGroupRef Id="DesktopNetCoreRuntime10016Redist_x86" />
+    </PackageGroup>
+    <bal:BootstrapperApplicationPrerequisiteInformation PackageId="DesktopNetCoreRuntime10016Redist_x86" LicenseUrl="https://go.microsoft.com/fwlink/?LinkId=329770" />
+  </Fragment>
+</Wix>

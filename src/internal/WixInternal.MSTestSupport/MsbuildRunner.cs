@@ -8,7 +8,7 @@ namespace WixInternal.MSTestSupport
 
     public class MsbuildRunner : ExternalExecutable
     {
-        private static readonly string VswhereFindArguments = "-property installationPath -version [17.0,18.0)";
+        private static readonly string VswhereFindArguments = "-products * -latest -requires Microsoft.Component.MSBuild -property installationPath -version [17.0,19.0)";
         private static readonly string MsbuildCurrentRelativePath = @"MSBuild\Current\Bin\MSBuild.exe";
         private static readonly string MsbuildCurrentRelativePath64 = @"MSBuild\Current\Bin\amd64\MSBuild.exe";
 
@@ -40,8 +40,13 @@ namespace WixInternal.MSTestSupport
                     string msbuildCurrentPath = null;
                     string msbuildCurrentPath64 = null;
 
-                    foreach (var installPath in vswhereResult.StandardOutput)
+                    foreach (var rawInstallPath in vswhereResult.StandardOutput)
                     {
+                        var installPath = rawInstallPath.Trim().TrimStart('\uFEFF').Trim('"');
+                        if (!Directory.Exists(installPath))
+                        {
+                            continue;
+                        }
                         if (msbuildCurrentPath == null)
                         {
                             var path = Path.Combine(installPath, MsbuildCurrentRelativePath);
@@ -61,7 +66,24 @@ namespace WixInternal.MSTestSupport
                         }
                     }
 
-                    if (msbuildCurrentPath != null)
+                    var activeVs = Environment.GetEnvironmentVariable("VSINSTALLDIR");
+                    if (!String.IsNullOrWhiteSpace(activeVs))
+                    {
+                        var candidate = Path.Combine(activeVs, MsbuildCurrentRelativePath);
+                        var candidate64 = Path.Combine(activeVs, MsbuildCurrentRelativePath64);
+
+                        if (msbuildCurrentPath == null && File.Exists(candidate))
+                        {
+                            msbuildCurrentPath = candidate;
+                        }
+
+                        if (msbuildCurrentPath64 == null && File.Exists(candidate64))
+                        {
+                            msbuildCurrentPath64 = candidate64;
+                        }
+                    }
+
+if (msbuildCurrentPath != null)
                     {
                         MsbuildCurrentRunner = new MsbuildRunner(msbuildCurrentPath);
                     }

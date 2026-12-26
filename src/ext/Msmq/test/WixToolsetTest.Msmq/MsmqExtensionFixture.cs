@@ -10,6 +10,7 @@ namespace WixToolsetTest.Msmq
     using WixInternal.MSTestSupport;
     using WixInternal.Core.MSTestPackage;
     using WixToolset.Msmq;
+    using WixToolset.Util;
 
     [TestClass]
     public class MsmqExtensionFixture
@@ -63,15 +64,9 @@ namespace WixToolsetTest.Msmq
 
         private static void BuildWithUtil(string[] args)
         {
-            var extensionResult = WixRunner.Execute(warningsAsErrors: true, new[]
-                {
-                    "extension", "add",
-                    "WixToolset.Util.wixext",
-                });
-
             args = args.Concat(new[]
             {
-                "-ext", "WixToolset.Util.wixext",
+                "-ext", typeof(UtilExtensionFactory).Assembly.Location,
                 "-arch", "arm64"
             }).ToArray();
 
@@ -83,7 +78,7 @@ namespace WixToolsetTest.Msmq
         {
             args = args.Concat(new[]
             {
-                "-ext", "WixToolset.Util.wixext",
+                "-ext", typeof(UtilExtensionFactory).Assembly.Location,
             }).ToArray();
 
             var result = WixRunner.Execute(args);

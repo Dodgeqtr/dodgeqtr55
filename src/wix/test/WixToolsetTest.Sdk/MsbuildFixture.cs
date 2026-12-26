@@ -701,15 +701,15 @@ namespace WixToolsetTest.Sdk
                 WixAssert.StringCollectionEmpty(warnings);
 
                 var releaseFiles = Directory.EnumerateFiles(filesFolder, "*", SearchOption.AllDirectories);
-                var releaseFileSizes = releaseFiles.Select(p => PathAndSize(p, filesFolder)).OrderBy(s => s).ToArray();
+                var releaseFileSizes = releaseFiles.Select(p => PathAndSize(p, filesFolder)).OrderBy(s => s, StringComparer.Ordinal).ToArray();
 
                 WixAssert.CompareLineByLine(new[]
                 {
-                    @"net472_x64\e_sqlite3.dll - 1601536",
-                    @"net472_x86\e_sqlite3.dll - 1207296",
-                    @"net6_x64\e_sqlite3.dll - 1601536",
-                    @"net6_x86\e_sqlite3.dll - 1207296",
-                }, releaseFileSizes);
+                    @"net472_x64\e_sqlite3.dll - 2008576",
+                    @"net472_x86\e_sqlite3.dll - 1565184",
+                    @"net10_x64\e_sqlite3.dll - 2008576",
+                    @"net10_x86\e_sqlite3.dll - 1565184",
+                }.OrderBy(s => s, StringComparer.Ordinal).ToArray(), releaseFileSizes);
             }
         }
 
@@ -739,19 +739,19 @@ namespace WixToolsetTest.Sdk
                 WixAssert.StringCollectionEmpty(warnings);
 
                 var releaseFiles = Directory.EnumerateFiles(filesFolder, "*", SearchOption.AllDirectories);
-                var releaseFileSizes = releaseFiles.Select(p => PathAndSize(p, filesFolder)).OrderBy(s => s).ToArray();
+                var releaseFileSizes = releaseFiles.Select(p => PathAndSize(p, filesFolder)).OrderBy(s => s, StringComparer.Ordinal).ToArray();
 
                 WixAssert.CompareLineByLine(new[]
                 {
-                    @"debug_net472_x64\e_sqlite3.dll - 1601536",
-                    @"debug_net472_x86\e_sqlite3.dll - 1207296",
-                    @"debug_net6_x64\e_sqlite3.dll - 1601536",
-                    @"debug_net6_x86\e_sqlite3.dll - 1207296",
-                    @"release_net472_x64\e_sqlite3.dll - 1601536",
-                    @"release_net472_x86\e_sqlite3.dll - 1207296",
-                    @"release_net6_x64\e_sqlite3.dll - 1601536",
-                    @"release_net6_x86\e_sqlite3.dll - 1207296",
-                }, releaseFileSizes);
+                    @"debug_net472_x64\e_sqlite3.dll - 2008576",
+                    @"debug_net472_x86\e_sqlite3.dll - 1565184",
+                    @"debug_net10_x64\e_sqlite3.dll - 2008576",
+                    @"debug_net10_x86\e_sqlite3.dll - 1565184",
+                    @"release_net472_x64\e_sqlite3.dll - 2008576",
+                    @"release_net472_x86\e_sqlite3.dll - 1565184",
+                    @"release_net10_x64\e_sqlite3.dll - 2008576",
+                    @"release_net10_x86\e_sqlite3.dll - 1565184",
+                }.OrderBy(s => s, StringComparer.Ordinal).ToArray(), releaseFileSizes);
             }
         }
 
