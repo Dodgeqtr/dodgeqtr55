@@ -40,3 +40,8 @@ jobs:
         assert "'modify', '--installPath', ('" + chr(34) + "' + $vs + '" + chr(34) + "'), '--add', $component, '--quiet', '--norestart', '--noUpdateInstaller'" in build, "Installer arguments broadened or changed"
         assert "instanceId -notin $verified" in build and "Physical ATL x86/x64 headers/libraries still missing" in build, "Missing post-install validation"
         assert "Insufficient shared disk after ATL provisioning" in build and "Insufficient separate workspace/cache disk after ATL provisioning" in build, "Missing post-install disk guard"
+        assert "$env:TEMP = $testTemp" in build and "$env:TMP = $testTemp" in build and "[IO.Path]::GetTempPath()" in build, "Missing actual test temp validation"
+        assert "22GB" in build and "5GB" in build and "Test temporary directory must use the measured NTFS runner cache volume" in build, "Missing temp capacity/filesystem checks"
+        assert "wix-synthetic-write-check.txt" in build and "Synthetic temp probe cleanup failed" in build, "Missing bounded temp write/read/delete test"
+        assert 'set "TEMP=%WIX_CI_TEST_TEMP%"' in build and 'set "TMP=%WIX_CI_TEST_TEMP%"' in build and "Build .NET Framework temp" in build, "Build child temp is not explicitly verified"
+        assert "Report build volume space after test execution" in build and '%WIX_CI_TEST_TEMP%\\*.log' in build, "Missing relocated temp logs and disk evidence"

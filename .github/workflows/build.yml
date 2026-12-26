@@ -145,6 +145,42 @@ jobs:
           }
           "WIX_CI_VSINSTALLDIR=$vs" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
+          # .NET test fixtures use Path.GetTempPath(), not the workspace.
+          # Keep TEMP/TMP on the measured runner cache volume; reserve additional
+          # headroom for transient fixtures (peak use not yet measured).
+          $originalTemp = [IO.Path]::GetTempPath()
+          $originalTempDrive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($originalTemp))
+          Write-Host ("Original temp {0}: {1:N1} GiB free ({2})" -f $originalTempDrive.Name, ($originalTempDrive.AvailableFreeSpace / 1GB), $originalTempDrive.DriveFormat)
+          $tempRoot = [IO.Path]::GetFullPath($env:RUNNER_TEMP)
+          $testTemp = Join-Path $tempRoot ('wix-test-' + [Guid]::NewGuid().ToString('N'))
+          $tempDrive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($testTemp))
+          $workspaceDrive = [IO.DriveInfo]::new($workspaceDrive.Name)
+          $cacheDrive = [IO.DriveInfo]::new($cacheDrive.Name)
+          if ($tempDrive.DriveFormat -ne 'NTFS' -or $tempDrive.Name -ne $cacheDrive.Name) {
+            throw 'Test temporary directory must use the measured NTFS runner cache volume.'
+          }
+          if ($workspaceDrive.Name -eq $cacheDrive.Name) {
+            if ($workspaceDrive.AvailableFreeSpace -lt 22GB) { throw 'Insufficient shared disk for build/cache/test temp (22 GiB required).' }
+          } elseif ($workspaceDrive.AvailableFreeSpace -lt 18GB -or $cacheDrive.AvailableFreeSpace -lt 5GB) {
+            throw 'Insufficient separate build or cache/test temp volume (18 and 5 GiB required).'
+          }
+          if (Test-Path -LiteralPath $testTemp) { throw 'Unexpected existing test temp path.' }
+          New-Item -ItemType Directory -Path $testTemp | Out-Null
+          $env:TEMP = $testTemp
+          $env:TMP = $testTemp
+          $actualTemp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([char]92)
+          if ($actualTemp -ne $testTemp) { throw 'Actual .NET temp differs from selected directory.' }
+          $probe = Join-Path $testTemp 'wix-synthetic-write-check.txt'
+          try {
+            [IO.File]::WriteAllText($probe, 'wix-temp-probe')
+            if ([IO.File]::ReadAllText($probe) -ne 'wix-temp-probe') { throw 'Synthetic temp read/write check failed.' }
+          } finally {
+            if (Test-Path -LiteralPath $probe -PathType Leaf) { Remove-Item -LiteralPath $probe -Force }
+          }
+          if (Test-Path -LiteralPath $probe) { throw 'Synthetic temp probe cleanup failed.' }
+          Write-Host ("Selected test temp {0} on {1}: {2:N1} GiB free ({3})" -f $actualTemp, $tempDrive.Name, ($tempDrive.AvailableFreeSpace / 1GB), $tempDrive.DriveFormat)
+          "WIX_CI_TEST_TEMP=$testTemp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
           # Preserve the existing SDK mappings; build_init generates the real WiX SDK version.
           $seed = Get-Content src/internal/SetBuildNumber/global.json.pp -Raw | ConvertFrom-Json -AsHashtable
           if ($seed.sdk.version -ne '10.0.405' -or $seed.sdk.rollForward -ne 'latestPatch' -or $seed.sdk.allowPrerelease -ne $false) {
@@ -192,6 +228,11 @@ jobs:
           if not exist "%VCToolsInstallDir%atlmfc\lib\x64\atls.lib" exit /b 1
           echo Selected MSVC: %VCToolsVersion%
           echo %VCToolsVersion% | findstr /b /l "14.44." >nul || exit /b 1
+          if not defined WIX_CI_TEST_TEMP exit /b 1
+          if not exist "%WIX_CI_TEST_TEMP%" exit /b 1
+          set "TEMP=%WIX_CI_TEST_TEMP%"
+          set "TMP=%WIX_CI_TEST_TEMP%"
+          powershell.exe -NoProfile -Command "$a=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([char]92); if ($a -ne $env:WIX_CI_TEST_TEMP) { exit 1 }; Write-Host ('Build .NET Framework temp: ' + $a)" || exit /b 1
           call src\build_official.cmd
           exit /b %errorlevel%
         env:
@@ -202,6 +243,15 @@ jobs:
           SigningClientSecret:  ${{ env.SignBuild == 'true' && secrets.WIX_SIGNING_SECRET || '' }}
           SigningCertName:  ${{ env.SignBuild == 'true' && secrets.WIX_SIGNING_CERTNAME || '' }}
 
+      - name: Report build volume space after test execution
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $paths = @((Get-Location).Path, $env:NUGET_PACKAGES, $env:WIX_CI_TEST_TEMP, [IO.Path]::GetTempPath())
+          foreach ($path in ($paths | Where-Object { $_ })) {
+            $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($path))
+            Write-Host ("Path {0}: {1:N1} GiB free on {2} ({3})" -f $path, ($drive.AvailableFreeSpace / 1GB), $drive.Name, $drive.DriveFormat)
+          }
       - name: Validate test results
         shell: cmd
         run: 7z a build\testresults.zip @src\testresultfilelist.txt
@@ -215,7 +265,9 @@ jobs:
       - name: Collect integration test logs
         if: ${{ !cancelled() }}
         shell: cmd
-        run: 7z a "build\logs\test_burn_%GITHUB_RUN_ID%.zip" "%TEMP%\*.log" "%TEMP%\..\*.log"
+        run: |
+          7z a "build\logs\test_burn_%GITHUB_RUN_ID%.zip" "%TEMP%\*.log" "%TEMP%\..\*.log" || exit /b
+          if defined WIX_CI_TEST_TEMP if exist "%WIX_CI_TEST_TEMP%\*.log" 7z a "build\logs\test_burn_%GITHUB_RUN_ID%.zip" "%WIX_CI_TEST_TEMP%\*.log" || exit /b
 
       - name: Export Application event log
         if: ${{ !cancelled() }}
