@@ -165,7 +165,7 @@ extern "C" HRESULT DAPI DirEnsureDelete(
 // Read only volume metadata at the actual native TEMP drive root. Do not
 // log or traverse the temporary directory path itself. In the hosted fixture,
 // path ancestry and volume serials are also independently verified.
-static BOOL NativeTempDriveDiffers(
+static DWORD NativeTempDriveRelation(
     __in_z LPCWSTR wzTempDirectory,
     __in DWORD dwSourceVolumeSerial
     )
@@ -184,13 +184,17 @@ static BOOL NativeTempDriveDiffers(
         !((wzTemp[0] >= L'A' && wzTemp[0] <= L'Z') || (wzTemp[0] >= L'a' && wzTemp[0] <= L'z')) ||
         L':' != wzTemp[1] || L'\\' != wzTemp[2])
     {
-        return FALSE;
+        return 0;
     }
 
     wzTempRoot[0] = wzTemp[0];
-    return DRIVE_FIXED == ::GetDriveTypeW(wzTempRoot) &&
-           ::GetVolumeInformationW(wzTempRoot, NULL, 0, &dwTempSerial, NULL, NULL, wzFileSystem, countof(wzFileSystem)) &&
-           0 == wcscmp(wzFileSystem, L"NTFS") && dwSourceVolumeSerial != dwTempSerial;
+    if (DRIVE_FIXED == ::GetDriveTypeW(wzTempRoot) &&
+        ::GetVolumeInformationW(wzTempRoot, NULL, 0, &dwTempSerial, NULL, NULL, wzFileSystem, countof(wzFileSystem)) &&
+        0 == wcscmp(wzFileSystem, L"NTFS"))
+    {
+        return dwSourceVolumeSerial == dwTempSerial ? 1 : 2;
+    }
+    return 0;
 }
 
 
@@ -200,7 +204,8 @@ static BOOL NativeTempDriveDiffers(
 static BOOL TryUnlinkRunningFile(
     __in_z LPCWSTR wzPath,
     __in_z LPCWSTR wzTempDirectory,
-    __out BOOL* pfNativeTempDriveDiffers
+    __out BOOL* pfNativeTempDriveDiffers,
+    __out DIR_RUNNING_UNLINK_DIAGNOSTIC* pDiagnostic
     )
 {
     typedef DWORD (WINAPI* PFN_GETFINALPATHNAMEBYHANDLEW)(HANDLE, LPWSTR, DWORD, DWORD);
@@ -228,13 +233,23 @@ static BOOL TryUnlinkRunningFile(
 
     if (!hKernel)
     {
+        pDiagnostic->dwStage = DIR_RUNNING_UNLINK_MODULE;
+        pDiagnostic->dwWin32Error = ::GetLastError();
         goto LExit;
     }
 
     pfnGetFinalPath = reinterpret_cast<PFN_GETFINALPATHNAMEBYHANDLEW>(::GetProcAddress(hKernel, "GetFinalPathNameByHandleW"));
-    pfnSetFileInformation = reinterpret_cast<PFN_SETFILEINFORMATIONBYHANDLE>(::GetProcAddress(hKernel, "SetFileInformationByHandle"));
-    if (!pfnGetFinalPath || !pfnSetFileInformation)
+    if (!pfnGetFinalPath)
     {
+        pDiagnostic->dwStage = DIR_RUNNING_UNLINK_API;
+        pDiagnostic->dwWin32Error = ::GetLastError();
+        goto LExit;
+    }
+    pfnSetFileInformation = reinterpret_cast<PFN_SETFILEINFORMATIONBYHANDLE>(::GetProcAddress(hKernel, "SetFileInformationByHandle"));
+    if (!pfnSetFileInformation)
+    {
+        pDiagnostic->dwStage = DIR_RUNNING_UNLINK_API;
+        pDiagnostic->dwWin32Error = ::GetLastError();
         goto LExit;
     }
 
@@ -248,6 +263,7 @@ static BOOL TryUnlinkRunningFile(
           (sczExpected[4] >= L'a' && sczExpected[4] <= L'z')) ||
         L':' != sczExpected[5] || L'\\' != sczExpected[6])
     {
+        pDiagnostic->dwStage = DIR_RUNNING_UNLINK_EXPECTED_PATH;
         goto LExit;
     }
 
@@ -257,38 +273,95 @@ static BOOL TryUnlinkRunningFile(
     hFile = ::CreateFileW(sczExpected, DELETE | FILE_READ_ATTRIBUTES,
                          FILE_SHARE_READ, NULL, OPEN_EXISTING,
                          FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-    if (INVALID_HANDLE_VALUE == hFile ||
-        FILE_TYPE_DISK != ::GetFileType(hFile) ||
-        !::GetFileInformationByHandle(hFile, &info) ||
-        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
-        1 != info.nNumberOfLinks)
+    if (INVALID_HANDLE_VALUE == hFile)
     {
+        pDiagnostic->dwStage = DIR_RUNNING_UNLINK_OPEN;
+        pDiagnostic->dwWin32Error = ::GetLastError();
+        goto LExit;
+    }
+    if (FILE_TYPE_DISK != ::GetFileType(hFile))
+    {
+        pDiagnostic->dwStage = DIR_RUNNING_UNLINK_FILE_TYPE;
+        goto LExit;
+    }
+    if (!::GetFileInformationByHandle(hFile, &info))
+    {
+        pDiagnostic->dwStage = DIR_RUNNING_UNLINK_FILE_INFO;
+        pDiagnostic->dwWin32Error = ::GetLastError();
+        goto LExit;
+    }
+    if (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
+    {
+        pDiagnostic->dwStage = DIR_RUNNING_UNLINK_ATTRIBUTES;
+        goto LExit;
+    }
+    if (1 != info.nNumberOfLinks)
+    {
+        pDiagnostic->dwStage = DIR_RUNNING_UNLINK_LINK_COUNT;
         goto LExit;
     }
 
     // Compare the resolved path to reject unexpected parent junctions. This
     // check never authorizes a second path open, move, or ACL modification.
     cch = pfnGetFinalPath(hFile, NULL, 0, 0); // FILE_NAME_NORMALIZED | VOLUME_NAME_DOS
-    if (!cch || cch > 32768 || FAILED(StrAlloc(&sczFinalPath, cch)))
+    if (!cch || cch > 32768)
     {
+        pDiagnostic->dwStage = DIR_RUNNING_UNLINK_FINAL_LENGTH;
+        if (!cch)
+        {
+            pDiagnostic->dwWin32Error = ::GetLastError();
+        }
+        goto LExit;
+    }
+    if (FAILED(StrAlloc(&sczFinalPath, cch)))
+    {
+        pDiagnostic->dwStage = DIR_RUNNING_UNLINK_FINAL_ALLOC;
         goto LExit;
     }
 
     cchActual = pfnGetFinalPath(hFile, sczFinalPath, cch, 0);
-    if (!cchActual || cchActual >= cch || 0 != wcscmp(sczExpected, sczFinalPath))
+    if (!cchActual || cchActual >= cch)
     {
+        pDiagnostic->dwStage = DIR_RUNNING_UNLINK_FINAL_QUERY;
+        if (!cchActual)
+        {
+            pDiagnostic->dwWin32Error = ::GetLastError();
+        }
+        goto LExit;
+    }
+    if (0 != wcscmp(sczExpected, sczFinalPath))
+    {
+        pDiagnostic->dwStage = 0 == _wcsicmp(sczExpected, sczFinalPath) ? DIR_RUNNING_UNLINK_FINAL_PATH_CASE_ONLY : DIR_RUNNING_UNLINK_FINAL_PATH;
         goto LExit;
     }
 
     // Limit the new path to local NTFS volumes. Reject network paths and
     // mount-point ambiguity rather than broadening the cleanup behavior.
     wzLocalRoot[0] = sczExpected[4];
-    if (DRIVE_FIXED != ::GetDriveTypeW(wzLocalRoot) ||
-        !::GetVolumeInformationW(wzLocalRoot, NULL, 0, &dwVolumeSerial, NULL, NULL, wzFileSystem, countof(wzFileSystem)) ||
-        info.dwVolumeSerialNumber != dwVolumeSerial || 0 != wcscmp(wzFileSystem, L"NTFS"))
+    if (DRIVE_FIXED != ::GetDriveTypeW(wzLocalRoot))
     {
+        pDiagnostic->dwStage = DIR_RUNNING_UNLINK_DRIVE_TYPE;
         goto LExit;
     }
+    if (!::GetVolumeInformationW(wzLocalRoot, NULL, 0, &dwVolumeSerial, NULL, NULL, wzFileSystem, countof(wzFileSystem)))
+    {
+        pDiagnostic->dwStage = DIR_RUNNING_UNLINK_VOLUME_QUERY;
+        pDiagnostic->dwWin32Error = ::GetLastError();
+        goto LExit;
+    }
+    if (info.dwVolumeSerialNumber != dwVolumeSerial)
+    {
+        pDiagnostic->dwStage = DIR_RUNNING_UNLINK_VOLUME_SERIAL;
+        goto LExit;
+    }
+    if (0 != wcscmp(wzFileSystem, L"NTFS"))
+    {
+        pDiagnostic->dwStage = DIR_RUNNING_UNLINK_FILESYSTEM;
+        goto LExit;
+    }
+
+    // This read-only measurement is diagnostic, not permission to unlink.
+    pDiagnostic->dwNativeTempRelation = NativeTempDriveRelation(wzTempDirectory, info.dwVolumeSerialNumber);
 
     // The existing ACL still controls DELETE access. POSIX semantics remove
     // this link on close while an already executing image can finish.
@@ -298,8 +371,19 @@ static BOOL TryUnlinkRunningFile(
         hFile = INVALID_HANDLE_VALUE;
         if (fUnlinked)
         {
-            *pfNativeTempDriveDiffers = NativeTempDriveDiffers(wzTempDirectory, info.dwVolumeSerialNumber);
+            pDiagnostic->dwStage = DIR_RUNNING_UNLINK_POSIX_OK;
+            *pfNativeTempDriveDiffers = (2 == NativeTempDriveRelation(wzTempDirectory, info.dwVolumeSerialNumber));
         }
+        else
+        {
+            pDiagnostic->dwStage = DIR_RUNNING_UNLINK_CLOSE;
+            pDiagnostic->dwWin32Error = ::GetLastError();
+        }
+    }
+    else
+    {
+        pDiagnostic->dwStage = DIR_RUNNING_UNLINK_DISPOSITION;
+        pDiagnostic->dwWin32Error = ::GetLastError();
     }
 
 LExit:
@@ -317,7 +401,8 @@ static HRESULT DirEnsureDeleteInternal(
     __in DWORD dwFlags,
     __in_opt LPCWSTR wzRunningFile,
     __out_opt BOOL* pfUnlinked,
-    __out_opt BOOL* pfNativeTempDriveDiffers
+    __out_opt BOOL* pfNativeTempDriveDiffers,
+    __out_opt DIR_RUNNING_UNLINK_DIAGNOSTIC* pDiagnostic
     );
 
 extern "C" HRESULT DAPI DirEnsureDeleteEx(
@@ -325,7 +410,7 @@ extern "C" HRESULT DAPI DirEnsureDeleteEx(
     __in DWORD dwFlags
     )
 {
-    return DirEnsureDeleteInternal(wzPath, dwFlags, NULL, NULL, NULL);
+    return DirEnsureDeleteInternal(wzPath, dwFlags, NULL, NULL, NULL, NULL);
 }
 
 
@@ -334,12 +419,14 @@ extern "C" HRESULT DAPI DirEnsureDeleteExWithRunningFile(
     __in DWORD dwFlags,
     __in_z LPCWSTR wzRunningFile,
     __out BOOL* pfUnlinked,
-    __out BOOL* pfNativeTempDriveDiffers
+    __out BOOL* pfNativeTempDriveDiffers,
+    __out DIR_RUNNING_UNLINK_DIAGNOSTIC* pDiagnostic
     )
 {
     *pfUnlinked = FALSE;
     *pfNativeTempDriveDiffers = FALSE;
-    return DirEnsureDeleteInternal(wzPath, dwFlags, wzRunningFile, pfUnlinked, pfNativeTempDriveDiffers);
+    ZeroMemory(pDiagnostic, sizeof(*pDiagnostic));
+    return DirEnsureDeleteInternal(wzPath, dwFlags, wzRunningFile, pfUnlinked, pfNativeTempDriveDiffers, pDiagnostic);
 }
 
 
@@ -348,7 +435,8 @@ static HRESULT DirEnsureDeleteInternal(
     __in DWORD dwFlags,
     __in_opt LPCWSTR wzRunningFile,
     __out_opt BOOL* pfUnlinked,
-    __out_opt BOOL* pfNativeTempDriveDiffers
+    __out_opt BOOL* pfNativeTempDriveDiffers,
+    __out_opt DIR_RUNNING_UNLINK_DIAGNOSTIC* pDiagnostic
     )
 {
     Assert(wzPath && *wzPath);
@@ -448,15 +536,29 @@ static HRESULT DirEnsureDeleteInternal(
                         }
                     }
 
+                    // Record a nominated basename match without authorizing
+                    // alternate spelling, casing, or a second path open.
+                    BOOL fExactRunningFile = wzRunningFile && 0 == wcscmp(wzRunningFile, sczDelete);
+                    LPCWSTR wzNominatedName = wzRunningFile ? wcsrchr(wzRunningFile, L'\\') : NULL;
+                    if (pDiagnostic && DIR_RUNNING_UNLINK_NOT_OBSERVED == pDiagnostic->dwStage && !fExactRunningFile && wzNominatedName &&
+                        0 == _wcsicmp(wzNominatedName + 1, wzSafeFileName))
+                    {
+                        pDiagnostic->dwStage = DIR_RUNNING_UNLINK_NOMINATED_BASENAME_ONLY;
+                    }
+
                     if (!::DeleteFileW(sczDelete))
                     {
                         if (fScheduleDelete)
                         {
+                            if (pDiagnostic && fExactRunningFile)
+                            {
+                                pDiagnostic->dwInitialDeleteError = ::GetLastError();
+                            }
                             // The exact nominated direct-child image may use
                             // modern unlink. Recursive calls do not opt in.
-                            if (wzRunningFile && pfUnlinked && pfNativeTempDriveDiffers &&
-                                0 == wcscmp(wzRunningFile, sczDelete) &&
-                                TryUnlinkRunningFile(sczDelete, sczTempDirectory, pfNativeTempDriveDiffers))
+                            if (wzRunningFile && pfUnlinked && pfNativeTempDriveDiffers && pDiagnostic &&
+                                fExactRunningFile &&
+                                TryUnlinkRunningFile(sczDelete, sczTempDirectory, pfNativeTempDriveDiffers, pDiagnostic))
                             {
                                 *pfUnlinked = TRUE;
                                 continue;
@@ -480,6 +582,10 @@ static HRESULT DirEnsureDeleteInternal(
                         {
                             DirExitWithPathLastError(hr, "Failed to delete file: %ls", sczDelete);
                         }
+                    }
+                    else if (pDiagnostic && fExactRunningFile)
+                    {
+                        pDiagnostic->dwStage = DIR_RUNNING_UNLINK_DIRECT_DELETE_OK;
                     }
                 }
             } while (::FindNextFileW(hFind, &wfd));

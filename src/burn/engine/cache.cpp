@@ -2266,6 +2266,7 @@ static HRESULT RemoveBundleOrPackage(
     LPWSTR sczRunningFile = NULL;
     BOOL fUnlinked = FALSE;
     BOOL fNativeTempDriveDiffers = FALSE;
+    DIR_RUNNING_UNLINK_DIAGNOSTIC unlinkDiagnostic = { };
 
     hr = CacheGetCompletedPath(pCache, fPerMachine, wzCacheId, &sczDirectory);
     ExitOnFailure(hr, "Failed to calculate cache path.");
@@ -2295,8 +2296,13 @@ static HRESULT RemoveBundleOrPackage(
             ::Sleep(FILE_OPERATION_RETRY_WAIT);
         }
 
-        hr = sczRunningFile ? DirEnsureDeleteExWithRunningFile(sczDirectory, DIR_DELETE_FILES | DIR_DELETE_RECURSE | DIR_DELETE_SCHEDULE, sczRunningFile, &fUnlinked, &fNativeTempDriveDiffers) :
+        hr = sczRunningFile ? DirEnsureDeleteExWithRunningFile(sczDirectory, DIR_DELETE_FILES | DIR_DELETE_RECURSE | DIR_DELETE_SCHEDULE, sczRunningFile, &fUnlinked, &fNativeTempDriveDiffers, &unlinkDiagnostic) :
                              DirEnsureDeleteEx(sczDirectory, DIR_DELETE_FILES | DIR_DELETE_RECURSE | DIR_DELETE_SCHEDULE);
+        if (fBundle)
+        {
+            // Only fixed numeric diagnostic fields and the already logged ID.
+            LogStringLine(REPORT_STANDARD, "Bundle cache unlink diagnostic for %ls: stage=%lu win32=%lu delete=%lu native-temp-relation=%lu.", wzBundleOrPackageId, unlinkDiagnostic.dwStage, unlinkDiagnostic.dwWin32Error, unlinkDiagnostic.dwInitialDeleteError, unlinkDiagnostic.dwNativeTempRelation);
+        }
         if (fUnlinked)
         {
             // The bundle ID is already reported by MSG_UNCACHE_BUNDLE. This
