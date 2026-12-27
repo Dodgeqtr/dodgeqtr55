@@ -15,6 +15,7 @@ namespace DutilTests
         void AllocChainFromAtomSortsDescending()
         {
             HRESULT hr = S_OK;
+            bool atomInitialized = false;
             ATOM_FEED* pFeed = NULL;
             APPLICATION_UPDATE_CHAIN* pChain = NULL;
 
@@ -22,8 +23,9 @@ namespace DutilTests
 
             try
             {
-                XmlInitialize();
-                NativeAssert::Succeeded(hr, "Failed to initialize Xml.");
+                hr = AtomInitialize();
+                atomInitialized = SUCCEEDED(hr);
+                NativeAssert::Succeeded(hr, "Failed to initialize Atom.");
 
                 pin_ptr<const wchar_t> feedFilePath = PtrToStringChars(TestData::Get("TestData", "ApupUtilTests", "FeedBv2.0.xml"));
                 hr = AtomParseFromFile(feedFilePath, &pFeed);
@@ -39,6 +41,14 @@ namespace DutilTests
             }
             finally
             {
+                ReleaseApupChain(pChain);
+                ReleaseNullAtomFeed(pFeed);
+
+                if (atomInitialized)
+                {
+                    AtomUninitialize();
+                }
+
                 DutilUninitialize();
             }
         }

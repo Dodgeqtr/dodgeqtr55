@@ -40,8 +40,13 @@ namespace WixInternal.TestSupport
                     string msbuildCurrentPath = null;
                     string msbuildCurrentPath64 = null;
 
-                    foreach (var installPath in vswhereResult.StandardOutput)
+                    foreach (var rawInstallPath in vswhereResult.StandardOutput)
                     {
+                        var installPath = rawInstallPath.Trim().TrimStart('\uFEFF').Trim('"');
+                        if (!Directory.Exists(installPath))
+                        {
+                            continue;
+                        }
                         if (msbuildCurrentPath == null)
                         {
                             var path = Path.Combine(installPath, MsbuildCurrentRelativePath);
@@ -61,7 +66,24 @@ namespace WixInternal.TestSupport
                         }
                     }
 
-                    if (msbuildCurrentPath != null)
+                    var activeVs = Environment.GetEnvironmentVariable("VSINSTALLDIR");
+                    if (!String.IsNullOrWhiteSpace(activeVs))
+                    {
+                        var candidate = Path.Combine(activeVs, MsbuildCurrentRelativePath);
+                        var candidate64 = Path.Combine(activeVs, MsbuildCurrentRelativePath64);
+
+                        if (msbuildCurrentPath == null && File.Exists(candidate))
+                        {
+                            msbuildCurrentPath = candidate;
+                        }
+
+                        if (msbuildCurrentPath64 == null && File.Exists(candidate64))
+                        {
+                            msbuildCurrentPath64 = candidate64;
+                        }
+                    }
+
+if (msbuildCurrentPath != null)
                     {
                         MsbuildCurrentRunner = new MsbuildRunner(msbuildCurrentPath);
                     }

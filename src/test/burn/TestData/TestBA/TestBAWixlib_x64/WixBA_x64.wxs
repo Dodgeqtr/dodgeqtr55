@@ -11,7 +11,7 @@
     </BootstrapperApplication>
 
     <PackageGroup Id="WixBAdnc_x64">
-      <PackageGroupRef Id="DesktopNetCoreRuntime609Redist_x64AsPrereq" />
+      <PackageGroupRef Id="DesktopNetCoreRuntime10016Redist_x64AsPrereq" />
     </PackageGroup>
 
     <netfx:DotNetCoreSdkSearchRef Id="DOTNETCORESDK6_x64" />

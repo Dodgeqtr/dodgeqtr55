@@ -92,7 +92,8 @@ namespace WixToolsetTest.BurnE2E
                 WixAssert.Skip($"Install exited with {bundle.LastExitCode}");
             }
 
-            bundle.Uninstall(cachedBundlePath);
+            var uninstallLogPath = bundle.Uninstall(cachedBundlePath);
+            bundle.VerifyCrossVolumePosixUnlinkLogged(uninstallLogPath);
 
             // Source file should *not* be installed
             Assert.False(File.Exists(packageSourceCodeInstalled), $"{packageName} payload should have been removed by uninstall from: {packageSourceCodeInstalled}");

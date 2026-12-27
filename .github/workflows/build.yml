@@ -16,11 +16,16 @@ env:
   DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
   DOTNET_CLI_TELEMETRY_OPTOUT: true
   NUGET_XMLDOC_MODE: skip
+  NuGetAudit: 'true'
+  NuGetAuditMode: all
+  NuGetAuditLevel: low
+  MSBUILDDISABLENODEREUSE: '1'
 
 jobs:
   build:
     name: Build
-    runs-on: windows-2022
+    # Current documented VS18 image; preflight below fails closed if it changes or is unavailable.
+    runs-on: windows-2025-vs2026
     env:
       RepoOrg: ${{ github.repository_owner }}
       SignBuild: ${{ github.repository_owner == 'wixtoolset' && startsWith(github.ref, 'refs/tags/v') }}
@@ -34,9 +39,323 @@ jobs:
         with:
           fetch-depth: 0
 
-      # - name: Configure Visual Studio
-      #   shell: cmd
-      #   run: ./src/vs_config.cmd
+      - name: Install supported .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.405'
+
+      - name: Verify and provision disposable Windows build prerequisites
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') {
+            throw 'Runtime integration tests require a disposable GitHub-hosted Windows VM.'
+          }
+
+          # Exact fresh local build used 18.385 GiB logical repo+NuGet files.
+          # This is not peak/allocated space; keep headroom and do not remove fixtures.
+          $cache = Join-Path $env:RUNNER_TEMP 'wix-nuget-packages'
+          $workspaceDrive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot((Get-Location).Path))
+          $cacheDrive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($cache))
+          if ($workspaceDrive.DriveFormat -ne 'NTFS') {
+            throw 'WiX runtime integration has not been verified on this workspace filesystem; NTFS required.'
+          }
+          Write-Host ("Workspace {0}: {1:N1} GiB free; cache {2}: {3:N1} GiB free" -f $workspaceDrive.Name, ($workspaceDrive.AvailableFreeSpace / 1GB), $cacheDrive.Name, ($cacheDrive.AvailableFreeSpace / 1GB))
+          if ($workspaceDrive.Name -eq $cacheDrive.Name) {
+            if ($workspaceDrive.AvailableFreeSpace -lt 20GB) {
+              throw 'Insufficient disk for complete WiX build: require at least 20 GiB free on shared workspace/cache volume.'
+            }
+          } elseif ($workspaceDrive.AvailableFreeSpace -lt 18GB -or $cacheDrive.AvailableFreeSpace -lt 3GB) {
+            throw 'Insufficient disk for complete WiX build: require at least 18 GiB workspace and 3 GiB separate cache.'
+          }
+          "NUGET_PACKAGES=$cache" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          $vswhere = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (!(Test-Path $vswhere)) { throw 'Visual Studio installer discovery tool missing.' }
+          $paths = @(& $vswhere -products '*' -latest -version '[18.0,19.0)' -requires Microsoft.Component.MSBuild Microsoft.VisualStudio.Component.VC.14.44.17.14.x86.x64 -property installationPath)
+          if ($LASTEXITCODE -ne 0 -or $paths.Count -ne 1 -or !(Test-Path $paths[0])) {
+            throw 'Required VS18, MSBuild and MSVC 14.44 x86/x64 toolchain unavailable.'
+          }
+          $vs = $paths[0].Trim()
+          $toolsets = @(Get-ChildItem (Join-Path $vs 'VC\Tools\MSVC') -Directory | Where-Object Name -Like '14.44.*')
+          $atl = @($toolsets | Where-Object {
+            (Test-Path (Join-Path $_.FullName 'atlmfc\include\atlbase.h')) -and
+            (Test-Path (Join-Path $_.FullName 'atlmfc\lib\x86\atls.lib')) -and
+            (Test-Path (Join-Path $_.FullName 'atlmfc\lib\x64\atls.lib'))
+          })
+          $component = 'Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL'
+          Write-Host "ATL toolsets before provisioning: $($atl.Count)"
+          if ($atl.Count -eq 0) {
+            # Modify only the selected VS18 instance on this ephemeral runner.
+            $instances = @(& $vswhere -products '*' -latest -version '[18.0,19.0)' -requires Microsoft.Component.MSBuild Microsoft.VisualStudio.Component.VC.14.44.17.14.x86.x64 -format json | ConvertFrom-Json)
+            if ($LASTEXITCODE -ne 0 -or $instances.Count -ne 1 -or $instances[0].installationPath -ne $vs -or $instances[0].instanceId -notmatch '^[a-fA-F0-9]{8}$') {
+              throw 'Cannot verify exact selected VS18 instance.'
+            }
+            $instanceId = $instances[0].instanceId
+            $catalog = Join-Path $env:ProgramData "Microsoft\VisualStudio\Packages\_Instances\$instanceId\catalog.json"
+            if (!(Test-Path -LiteralPath $catalog -PathType Leaf)) {
+              throw 'Selected instance catalog unavailable; ATL provisioning not attempted.'
+            }
+            $package = @((Get-Content -LiteralPath $catalog -Raw | ConvertFrom-Json).packages | Where-Object { $_.id -eq $component -and $_.type -eq 'Component' })
+            if ($package.Count -ne 1) { throw 'Exact ATL component absent or ambiguous in selected VS catalog.' }
+            $setup = Join-Path (Split-Path -Parent $vswhere) 'setup.exe'
+            if (!(Test-Path -LiteralPath $setup -PathType Leaf)) { throw 'Installed Visual Studio setup.exe unavailable.' }
+            $signature = Get-AuthenticodeSignature -LiteralPath $setup
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -ne 'Microsoft Corporation') {
+              throw 'Visual Studio installer signature is not valid Microsoft Corporation.'
+            }
+            $alreadyInstalled = @(& $vswhere -products '*' -version '[18.0,19.0)' -requires $component -property instanceId)
+            if ($LASTEXITCODE -ne 0 -or $instanceId -in $alreadyInstalled) {
+              throw 'ATL registered but files missing, or component status cannot be verified.'
+            }
+            if ((Get-Process -Name 'setup','vs_installer','vs_installershell' -ErrorAction SilentlyContinue | Measure-Object).Count -gt 0) {
+              throw 'Another installer is active; refusing concurrent installation.'
+            }
+            if ($vs.Contains('"')) { throw 'Unexpected quoting in selected VS path.' }
+            Write-Host "Provisioning catalog component $component $($package[0].version) on instance $instanceId only."
+            $arguments = @('modify', '--installPath', ('"' + $vs + '"'), '--add', $component, '--quiet', '--norestart', '--noUpdateInstaller')
+            $install = Start-Process -FilePath $setup -ArgumentList $arguments -Wait -PassThru
+            Write-Host "ATL installer exit code: $($install.ExitCode)"
+            if ($install.ExitCode -ne 0) { throw 'ATL provision did not complete without restart/update; refusing to build.' }
+            $verified = @(& $vswhere -products '*' -version '[18.0,19.0)' -requires $component -property instanceId)
+            if ($LASTEXITCODE -ne 0 -or $instanceId -notin $verified) { throw 'Exact ATL component not registered after installer.' }
+            $toolsets = @(Get-ChildItem (Join-Path $vs 'VC\Tools\MSVC') -Directory | Where-Object Name -Like '14.44.*')
+            $atl = @($toolsets | Where-Object {
+              (Test-Path (Join-Path $_.FullName 'atlmfc\include\atlbase.h')) -and
+              (Test-Path (Join-Path $_.FullName 'atlmfc\lib\x86\atls.lib')) -and
+              (Test-Path (Join-Path $_.FullName 'atlmfc\lib\x64\atls.lib'))
+            })
+            if ($atl.Count -eq 0) { throw 'Physical ATL x86/x64 headers/libraries still missing.' }
+            # Installer may consume disk; enforce the original thresholds again.
+            $workspaceDrive = [IO.DriveInfo]::new($workspaceDrive.Name)
+            $cacheDrive = [IO.DriveInfo]::new($cacheDrive.Name)
+            if ($workspaceDrive.Name -eq $cacheDrive.Name) {
+              if ($workspaceDrive.AvailableFreeSpace -lt 20GB) { throw 'Insufficient shared disk after ATL provisioning.' }
+            } elseif ($workspaceDrive.AvailableFreeSpace -lt 18GB -or $cacheDrive.AvailableFreeSpace -lt 3GB) {
+              throw 'Insufficient separate workspace/cache disk after ATL provisioning.'
+            }
+          }
+          Write-Host "ATL toolsets after provisioning: $($atl.Count)"
+          foreach ($toolset in $atl) {
+            foreach ($relative in @('atlmfc\include\atlbase.h','atlmfc\lib\x86\atls.lib','atlmfc\lib\x64\atls.lib')) {
+              $file = Join-Path $toolset.FullName $relative
+              Write-Host "$file SHA256 $((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash)"
+            }
+          }
+          "WIX_CI_VSINSTALLDIR=$vs" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          # .NET test fixtures use Path.GetTempPath(), not the workspace.
+          # Keep TEMP/TMP on the measured runner cache volume; reserve additional
+          # headroom for transient fixtures (peak use not yet measured).
+          $originalTemp = [IO.Path]::GetTempPath()
+          $originalTempDrive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($originalTemp))
+          Write-Host ("Original temp {0}: {1:N1} GiB free ({2})" -f $originalTempDrive.Name, ($originalTempDrive.AvailableFreeSpace / 1GB), $originalTempDrive.DriveFormat)
+          $tempRoot = [IO.Path]::GetFullPath($env:RUNNER_TEMP)
+          $testTemp = Join-Path $tempRoot ('wix-test-' + [Guid]::NewGuid().ToString('N'))
+          $tempDrive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($testTemp))
+          $workspaceDrive = [IO.DriveInfo]::new($workspaceDrive.Name)
+          $cacheDrive = [IO.DriveInfo]::new($cacheDrive.Name)
+          if ($tempDrive.DriveFormat -ne 'NTFS' -or $tempDrive.Name -ne $cacheDrive.Name) {
+            throw 'Test temporary directory must use the measured NTFS runner cache volume.'
+          }
+          if ($workspaceDrive.Name -eq $cacheDrive.Name) {
+            if ($workspaceDrive.AvailableFreeSpace -lt 22GB) { throw 'Insufficient shared disk for build/cache/test temp (22 GiB required).' }
+          } elseif ($workspaceDrive.AvailableFreeSpace -lt 18GB -or $cacheDrive.AvailableFreeSpace -lt 5GB) {
+            throw 'Insufficient separate build or cache/test temp volume (18 and 5 GiB required).'
+          }
+          if (Test-Path -LiteralPath $testTemp) { throw 'Unexpected existing test temp path.' }
+          New-Item -ItemType Directory -Path $testTemp | Out-Null
+          $env:TEMP = $testTemp
+          $env:TMP = $testTemp
+          $actualTemp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([char]92)
+          if ($actualTemp -ne $testTemp) { throw 'Actual .NET temp differs from selected directory.' }
+          $probe = Join-Path $testTemp 'wix-synthetic-write-check.txt'
+          try {
+            [IO.File]::WriteAllText($probe, 'wix-temp-probe')
+            if ([IO.File]::ReadAllText($probe) -ne 'wix-temp-probe') { throw 'Synthetic temp read/write check failed.' }
+          } finally {
+            if (Test-Path -LiteralPath $probe -PathType Leaf) { Remove-Item -LiteralPath $probe -Force }
+          }
+          if (Test-Path -LiteralPath $probe) { throw 'Synthetic temp probe cleanup failed.' }
+          Write-Host ("Selected test temp {0} on {1}: {2:N1} GiB free ({3})" -f $actualTemp, $tempDrive.Name, ($tempDrive.AvailableFreeSpace / 1GB), $tempDrive.DriveFormat)
+          "WIX_CI_TEST_TEMP=$testTemp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          # Burn's running cached bundle cannot be renamed across volumes.
+          # Control the runtime test only on the default package-cache volume;
+          # keep builds, SDK/CAB tests, and NuGet on the measured runner volume.
+          $machineCacheDrive = [IO.Path]::GetPathRoot([Environment]::GetFolderPath('CommonApplicationData'))
+          $userCacheDrive = [IO.Path]::GetPathRoot([Environment]::GetFolderPath('LocalApplicationData'))
+          $originalTempDrive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($originalTemp))
+          if ($originalTempDrive.DriveFormat -ne 'NTFS' -or
+              $originalTempDrive.Name -ne $machineCacheDrive -or
+              $originalTempDrive.Name -ne $userCacheDrive -or
+              $originalTempDrive.AvailableFreeSpace -lt 5GB) {
+            throw 'Burn runtime control requires 5 GiB free on the original NTFS default package-cache volume.'
+          }
+          # The previous 90-character C: temp prefix pushed real MSI/MSP log
+          # paths to 260-282 characters (errors 87/1622). Keep the same-volume
+          # runtime control but a unique short child of the runner's own TEMP.
+          $originalTempFull = [IO.Path]::GetFullPath($originalTemp).TrimEnd([char]92)
+          $profileLocal = [IO.Path]::GetFullPath([Environment]::GetFolderPath('LocalApplicationData')).TrimEnd([char]92)
+          if (!$originalTempFull.StartsWith($profileLocal + [char]92, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Burn runtime control must use the runner user profile TEMP.'
+          }
+          $ancestor = Get-Item -LiteralPath $originalTempFull -Force
+          while ($ancestor) {
+            if ($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+              throw 'Burn runtime control TEMP ancestry must not contain reparse points.'
+            }
+            $ancestor = $ancestor.Parent
+          }
+
+          # Rely on, and verify, the runner-owned inherited ACL; never rewrite
+          # an existing directory or widen access. Non-owner identities may
+          # have read/execute permissions only.
+          $runnerSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $trustedSids = @($runnerSid, 'S-1-5-18', 'S-1-5-32-544')
+          $readMask = [int64]([System.Security.AccessControl.FileSystemRights]::ReadAndExecute -bor [System.Security.AccessControl.FileSystemRights]::Synchronize)
+          function Assert-RunnerTestOwnedDirectoryAcl([string]$path) {
+            $acl = Get-Acl -LiteralPath $path -ErrorAction Stop
+            if ($acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -notin $trustedSids) {
+              throw 'Burn test TEMP has an unexpected owner.'
+            }
+            foreach ($ace in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+              if ($ace.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and
+                  !($ace.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -and
+                  (([int64]$ace.FileSystemRights -band (-bnot $readMask)) -ne 0) -and
+                  $ace.IdentityReference.Value -notin $trustedSids) {
+                throw 'Burn test TEMP grants write or administrative access to an unexpected identity.'
+              }
+            }
+          }
+          Assert-RunnerTestOwnedDirectoryAcl $originalTempFull
+          $burnRuntimeTemp = Join-Path $originalTempFull ('wr-' + [Guid]::NewGuid().ToString('N').Substring(0,8))
+          # 53 characters (including trailing separator) was the measured D:
+          # prefix in the prior run; a shorter/equal prefix keeps MSI log budget.
+          if (($burnRuntimeTemp.Length + 1) -gt [Math]::Min(53, $testTemp.Length + 1)) {
+            throw 'Burn runtime temp prefix exceeds the verified MSI log path budget.'
+          }
+          if (Test-Path -LiteralPath $burnRuntimeTemp) { throw 'Unexpected existing Burn runtime test temp path.' }
+          New-Item -ItemType Directory -Path $burnRuntimeTemp -ErrorAction Stop | Out-Null
+          $createdTemp = Get-Item -LiteralPath $burnRuntimeTemp -Force
+          if (!$createdTemp.PSIsContainer -or ($createdTemp.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'New Burn runtime temp is not an ordinary directory.'
+          }
+          Assert-RunnerTestOwnedDirectoryAcl $burnRuntimeTemp
+          "WIX_CI_BURN_RUNTIME_TEMP=$burnRuntimeTemp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host ("Burn runtime control temp {0} on {1}: {2:N1} GiB free" -f $burnRuntimeTemp, $originalTempDrive.Name, ($originalTempDrive.AvailableFreeSpace / 1GB))
+
+          # Framework-dependent net10.0/win-x86 TestExe is used by Burn fixtures.
+          # setup-dotnet sets generic DOTNET_ROOT to x64; apphost must use the
+          # architecture-specific root instead. Keep the x64 SDK and PATH unchanged.
+          function Test-X86MicrosoftPe([string]$file) {
+            if (!(Test-Path -LiteralPath $file -PathType Leaf)) { return $false }
+            $stream = [IO.File]::OpenRead($file)
+            $reader = [IO.BinaryReader]::new($stream)
+            try {
+              if ($reader.ReadUInt16() -ne 0x5a4d) { return $false }
+              $stream.Position = 0x3c
+              $stream.Position = $reader.ReadInt32()
+              if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x014c) { return $false }
+            } finally {
+              $reader.Dispose()
+            }
+            $signature = Get-AuthenticodeSignature -LiteralPath $file
+            return ($signature.Status -eq 'Valid' -and $signature.SignerCertificate.Subject -match '(^|,\s*)O=Microsoft Corporation(,|$)')
+          }
+          function Test-X86DotnetRuntime([string]$root) {
+            $dotnetHost = Join-Path $root 'dotnet.exe'
+            $core = Join-Path $root 'shared\Microsoft.NETCore.App\10.0.16\coreclr.dll'
+            $fxrRoot = Join-Path $root 'host\fxr'
+            if (!(Test-Path -LiteralPath $fxrRoot -PathType Container)) { return $false }
+            $versions = @(Get-ChildItem -LiteralPath $fxrRoot -Directory)
+            # Avoid selecting an unverified preview/native host.
+            if (!$versions.Count -or @($versions | Where-Object Name -NotMatch '^\d+\.\d+\.\d+$').Count) { return $false }
+            $latest = $versions | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+            $fxr = Join-Path $latest.FullName 'hostfxr.dll'
+            if (!(Test-X86MicrosoftPe $dotnetHost) -or !(Test-X86MicrosoftPe $fxr) -or !(Test-X86MicrosoftPe $core)) { return $false }
+            $runtimes = @(& $dotnetHost --list-runtimes)
+            if ($LASTEXITCODE -ne 0) { return $false }
+            $expected = "Microsoft.NETCore.App 10.0.16 [$(Join-Path $root 'shared\Microsoft.NETCore.App')]"
+            return ($expected -in $runtimes)
+          }
+          $x86Root = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'dotnet'
+          if (!(Test-X86DotnetRuntime $x86Root)) {
+            # Official .NET 10.0.16 x86 runtime binary archive (SDK 10.0.405 runtime).
+            # https://builds.dotnet.microsoft.com/dotnet/release-metadata/10.0/releases.json
+            # No installer, machine change, PATH edit or x64 SDK replacement.
+            $x86Root = Join-Path $tempRoot ('wix-dotnet-x86-' + [Guid]::NewGuid().ToString('N'))
+            $archive = "$x86Root.zip"
+            if ((Test-Path -LiteralPath $x86Root) -or (Test-Path -LiteralPath $archive)) { throw 'Unexpected existing x86 runtime location.' }
+            $runtimeUrl = 'https://builds.dotnet.microsoft.com/dotnet/Runtime/10.0.16/dotnet-runtime-10.0.16-win-x86.zip'
+            $runtimeSha512 = '6d3b64c0d059c54f6515fe70fed11c2304f7e2c2492e81d5f9120b1352db27c18bf9eb5512f2cf8ea190258285f7d5bf80de27db80a87f27b58c6d9125e3594a'
+            Invoke-WebRequest -Uri $runtimeUrl -OutFile $archive -TimeoutSec 120
+            if ((Get-FileHash -LiteralPath $archive -Algorithm SHA512).Hash -ne $runtimeSha512) { throw 'Official x86 runtime SHA512 mismatch.' }
+            Expand-Archive -LiteralPath $archive -DestinationPath $x86Root
+            if (!(Test-X86DotnetRuntime $x86Root)) { throw 'Verified archive did not provide functional Microsoft-signed x86 .NET 10.0.16.' }
+            Write-Host 'Provisioned SHA512-verified disposable .NET 10.0.16 x86 runtime archive.'
+          }
+          $workspaceDrive = [IO.DriveInfo]::new($workspaceDrive.Name)
+          $cacheDrive = [IO.DriveInfo]::new($cacheDrive.Name)
+          if ($workspaceDrive.Name -eq $cacheDrive.Name) {
+            if ($workspaceDrive.AvailableFreeSpace -lt 22GB) { throw 'Insufficient shared disk after x86 runtime verification.' }
+          } elseif ($workspaceDrive.AvailableFreeSpace -lt 18GB -or $cacheDrive.AvailableFreeSpace -lt 5GB) {
+            throw 'Insufficient separate disk after x86 runtime verification.'
+          }
+          Write-Host "Verified native x86 .NET 10.0.16 runtime at $x86Root"
+          "WIX_CI_DOTNET_X86_ROOT=$x86Root" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          # Probe the pinned SDK in a separate disposable directory. Never create
+          # repository global.json before SomeVer: its incremental template target
+          # skips outputs newer than their input templates.
+          if (Test-Path -LiteralPath global.json) {
+            throw 'Unexpected repository global.json before authentic version generation.'
+          }
+          $seed = Get-Content src/internal/SetBuildNumber/global.json.pp -Raw | ConvertFrom-Json -AsHashtable
+          if ($seed.sdk.version -ne '10.0.405' -or $seed.sdk.rollForward -ne 'latestPatch' -or $seed.sdk.allowPrerelease -ne $false) {
+            throw 'WiX SDK template and CI feature band disagree.'
+          }
+          [void]$seed['msbuild-sdks'].Remove('WixToolset.Sdk')
+          $sdkProbe = Join-Path $tempRoot ('wix-sdk-probe-' + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $sdkProbe | Out-Null
+          $seed | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $sdkProbe 'global.json') -Encoding utf8
+          Push-Location $sdkProbe
+          try {
+            $sdk = (& dotnet --version).Trim()
+            if ($LASTEXITCODE -ne 0 -or $sdk -notmatch '^10\.0\.4\d\d$' -or [version]$sdk -lt [version]'10.0.405') {
+              throw "Incompatible .NET SDK: $sdk"
+            }
+          } finally {
+            Pop-Location
+          }
+
+          # This fork has no v6.0.0 tag. Fetch only the genuine upstream annotated
+          # object into this disposable checkout; never create a remote/release tag.
+          if ($env:RepoOrg -ne 'wixtoolset') {
+            $tagRef = 'refs/tags/v6.0.0'
+            $tagObject = '0670796cbd89778eb8936cacc3e3cebaae492a72'
+            $tagCommit = '8c7432e50072e009353ea5f2c956ccf453476f71'
+            # Missing local ref is expected on this fork, regardless of host
+            # PowerShell native command error preference.
+            $tagStatus = & {
+              $PSNativeCommandUseErrorActionPreference = $false
+              & git show-ref --verify --quiet $tagRef
+              $LASTEXITCODE
+            }
+            if ($tagStatus -eq 1) {
+              & git -c 'http.https://github.com/.extraheader=' fetch --no-tags https://github.com/wixtoolset/wix.git ($tagRef + ':' + $tagRef)
+              if ($LASTEXITCODE -ne 0) { throw 'Unable to fetch authentic upstream tag.' }
+            } elseif ($tagStatus -ne 0) { throw 'Cannot inspect local tag reference.' }
+            $actualTag = (& git rev-parse $tagRef).Trim()
+            if ($LASTEXITCODE -ne 0 -or $actualTag -ne $tagObject) { throw 'Upstream tag object mismatch.' }
+            $actualCommit = (& git rev-parse ($tagRef + '^{}')).Trim()
+            if ($LASTEXITCODE -ne 0 -or $actualCommit -ne $tagCommit) { throw 'Upstream tag peeled commit mismatch.' }
+            & git merge-base --is-ancestor $tagCommit HEAD
+            if ($LASTEXITCODE -ne 0) { throw 'Authentic upstream tag is not an ancestor of the candidate.' }
+            Write-Host "Verified authentic upstream tag $actualTag, peeled $actualCommit, ancestor of HEAD."
+          }
+          Write-Host "Verified SDK $sdk, VS18 at $vs and ATL toolchain availability."
 
       - name: Install sign tool
         if: ${{ env.SignBuild == 'true' }}
@@ -65,7 +384,29 @@ jobs:
 
       - name: Build wix7
         shell: cmd
-        run: ./src/build_official.cmd
+        run: |
+          call "%WIX_CI_VSINSTALLDIR%\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64 -vcvars_ver=14.44 || exit /b
+          if not exist "%VCToolsInstallDir%atlmfc\include\atlbase.h" exit /b 1
+          if not exist "%VCToolsInstallDir%atlmfc\lib\x86\atls.lib" exit /b 1
+          if not exist "%VCToolsInstallDir%atlmfc\lib\x64\atls.lib" exit /b 1
+          echo Selected MSVC: %VCToolsVersion%
+          echo %VCToolsVersion% | findstr /b /l "14.44." >nul || exit /b 1
+          if not defined WIX_CI_TEST_TEMP exit /b 1
+          if not exist "%WIX_CI_TEST_TEMP%" exit /b 1
+          if not defined WIX_CI_BURN_RUNTIME_TEMP exit /b 1
+          if not exist "%WIX_CI_BURN_RUNTIME_TEMP%" exit /b 1
+          if not defined WIX_CI_DOTNET_X86_ROOT exit /b 1
+          if not exist "%WIX_CI_DOTNET_X86_ROOT%\dotnet.exe" exit /b 1
+          set "DOTNET_ROOT_X86=%WIX_CI_DOTNET_X86_ROOT%"
+          set "DOTNET_ROOT(x86)=%WIX_CI_DOTNET_X86_ROOT%"
+          set "TEMP=%WIX_CI_TEST_TEMP%"
+          set "TMP=%WIX_CI_TEST_TEMP%"
+          powershell.exe -NoProfile -Command "$a=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([char]92); if ($a -ne $env:WIX_CI_TEST_TEMP) { exit 1 }; Write-Host ('Build .NET Framework temp: ' + $a)" || exit /b 1
+          if exist global.json exit /b 1
+          call src\build_init.cmd || exit /b 1
+          powershell.exe -NoProfile -Command "$ErrorActionPreference='Stop'; $g=Get-Content global.json -Raw | ConvertFrom-Json; [xml]$p=Get-Content build\SomeVerInfo.props -Raw; $v=$g.'msbuild-sdks'.'WixToolset.Sdk'; $pv=@($p.Project.PropertyGroup | ForEach-Object {$_.PackageVersion} | Where-Object {$_}); if (-not $v -or $pv.Count -ne 1 -or $v -ne $pv[0] -or $v -match '^0\.0\.0(?:-|$)' -or $v -match '\{') { throw 'Generated WixToolset.Sdk version does not match authentic SomeVer PackageVersion' }; if ($g.sdk.version -ne '10.0.405' -or $g.sdk.rollForward -ne 'latestPatch' -or $g.sdk.allowPrerelease -ne $false) { throw 'Generated SDK feature band mismatch' }; $sdk=(& dotnet --version).Trim(); if ($LASTEXITCODE -ne 0 -or $sdk -notmatch '^10\.0\.4\d\d$' -or [version]$sdk -lt [version]'10.0.405') { throw 'Actual build SDK feature band mismatch' }; Write-Host ('Generated WixToolset.Sdk: ' + $v + '; SDK: ' + $sdk)" || exit /b 1
+          call src\build_official.cmd
+          exit /b %errorlevel%
         env:
           RuntimeTestsEnabled: true
           SigningKeyVaultUri:  ${{ env.SignBuild == 'true' && secrets.WIX_SIGNING_VAULTURI || '' }}
@@ -74,6 +415,15 @@ jobs:
           SigningClientSecret:  ${{ env.SignBuild == 'true' && secrets.WIX_SIGNING_SECRET || '' }}
           SigningCertName:  ${{ env.SignBuild == 'true' && secrets.WIX_SIGNING_CERTNAME || '' }}
 
+      - name: Report build volume space after test execution
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $paths = @((Get-Location).Path, $env:NUGET_PACKAGES, $env:WIX_CI_TEST_TEMP, $env:WIX_CI_BURN_RUNTIME_TEMP, [IO.Path]::GetTempPath())
+          foreach ($path in ($paths | Where-Object { $_ })) {
+            $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($path))
+            Write-Host ("Path {0}: {1:N1} GiB free on {2} ({3})" -f $path, ($drive.AvailableFreeSpace / 1GB), $drive.Name, $drive.DriveFormat)
+          }
       - name: Validate test results
         shell: cmd
         run: 7z a build\testresults.zip @src\testresultfilelist.txt
@@ -87,7 +437,32 @@ jobs:
       - name: Collect integration test logs
         if: ${{ !cancelled() }}
         shell: cmd
-        run: 7z a "build\logs\test_burn_%GITHUB_RUN_ID%.zip" "%TEMP%\*.log" "%TEMP%\..\*.log"
+        run: |
+          set "WIX_ORIGINAL_LOG_EXIT=0"
+          set "WIX_RELOCATED_LOG_EXIT=0"
+          set "WIX_BURN_RUNTIME_LOG_EXIT=0"
+          7z a "build\logs\test_burn_%GITHUB_RUN_ID%.zip" "%TEMP%\*.log" "%TEMP%\..\*.log"
+          set "WIX_ORIGINAL_LOG_EXIT=%errorlevel%"
+          if not defined WIX_CI_TEST_TEMP goto :wix_logs_done
+          if not exist "%WIX_CI_TEST_TEMP%\*.log" goto :wix_logs_none
+          7z a "build\logs\test_burn_relocated_%GITHUB_RUN_ID%.zip" "%WIX_CI_TEST_TEMP%\*.log"
+          set "WIX_RELOCATED_LOG_EXIT=%errorlevel%"
+          goto :wix_logs_done
+          :wix_logs_none
+          echo No top-level integration logs in relocated test temp.
+          :wix_logs_done
+          if not defined WIX_CI_BURN_RUNTIME_TEMP goto :wix_runtime_logs_done
+          if not exist "%WIX_CI_BURN_RUNTIME_TEMP%\*.log" goto :wix_runtime_logs_none
+          7z a "build\logs\test_burn_runtime_%GITHUB_RUN_ID%.zip" "%WIX_CI_BURN_RUNTIME_TEMP%\*.log"
+          set "WIX_BURN_RUNTIME_LOG_EXIT=%errorlevel%"
+          goto :wix_runtime_logs_done
+          :wix_runtime_logs_none
+          echo No top-level integration logs in Burn runtime control temp.
+          :wix_runtime_logs_done
+          echo Original log archive exit: %WIX_ORIGINAL_LOG_EXIT%; relocated archive exit: %WIX_RELOCATED_LOG_EXIT%; runtime archive exit: %WIX_BURN_RUNTIME_LOG_EXIT%
+          if not "%WIX_ORIGINAL_LOG_EXIT%"=="0" exit /b %WIX_ORIGINAL_LOG_EXIT%
+          if not "%WIX_RELOCATED_LOG_EXIT%"=="0" exit /b %WIX_RELOCATED_LOG_EXIT%
+          exit /b %WIX_BURN_RUNTIME_LOG_EXIT%
 
       - name: Export Application event log
         if: ${{ !cancelled() }}

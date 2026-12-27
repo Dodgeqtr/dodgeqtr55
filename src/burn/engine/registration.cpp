@@ -881,7 +881,7 @@ extern "C" HRESULT RegistrationSessionEnd(
         hr = RegDelete(pRegistration->hkRoot, pRegistration->sczRegistrationKey, REG_KEY_DEFAULT, TRUE);
         ExitOnPathFailure(hr, fDeleted, "Failed to delete registration key: %ls", pRegistration->sczRegistrationKey);
 
-        CacheRemoveBundle(pCache, pRegistration->fPerMachine, pRegistration->sczCode);
+        CacheRemoveBundle(pCache, pRegistration->fPerMachine, pRegistration->sczCode, pRegistration->sczExecutableName);
     }
     else // the mode needs to be updated so open the registration key.
     {

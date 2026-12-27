@@ -1068,6 +1068,7 @@ namespace WixToolsetTest.BurnE2E
             var bundleHv2InstallLogFilePath = bundleHv2.Install();
             bundleHv2.VerifyRegisteredAndInPackageCache();
             bundleHv1.VerifyUnregisteredAndRemovedFromPackageCache();
+            bundleHv1.VerifyCrossVolumePosixUnlinkLogged(bundleHv2InstallLogFilePath);
 
             packageA.VerifyInstalled(true);
             packageDv1.VerifyInstalled(false);

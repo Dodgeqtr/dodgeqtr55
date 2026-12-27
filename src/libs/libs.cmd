@@ -23,7 +23,7 @@ msbuild -Restore libs_t.proj -p:Configuration=%_C% -tl -nologo -m -warnaserror -
 
 dotnet test ^
  --results-directory %_L%\TestResults --blame-hang-timeout 1min --blame-hang-dump-type mini -l:"console;verbosity=detailed" ^
- %_B%\net6.0\WixToolsetTest.Versioning.dll ^
+ %_B%\net10.0\WixToolsetTest.Versioning.dll ^
  %_B%\x86\DUtilUnitTest.dll ^
  %_B%\x64\DUtilUnitTest.dll ^
  --nologo -l "trx;LogFileName=%_L%\TestResults\libs.trx" || exit /b

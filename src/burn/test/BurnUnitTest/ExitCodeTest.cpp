@@ -226,6 +226,11 @@ static DWORD CALLBACK ExitCodeTest_ElevationThreadProc(
     DWORD dwChildExitCode = 0;
     BOOL fRestart = FALSE;
     BOOL fApplying = FALSE;
+    BOOL fComInitialized = FALSE;
+
+    hr = ::CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    ExitOnFailure(hr, "Failed to initialize COM on elevation thread.");
+    fComInitialized = TRUE;
 
     LoadEngineState(&engineState);
 
@@ -250,6 +255,11 @@ LExit:
     BurnPipeConnectionUninitialize(pConnection);
     VariablesUninitialize(&engineState.variables);
     ReleaseStr(sczArguments);
+
+    if (fComInitialized)
+    {
+        ::CoUninitialize();
+    }
 
     return FAILED(hr) ? (DWORD)hr : dwChildExitCode;
 }

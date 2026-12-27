@@ -127,7 +127,8 @@ static HRESULT RemoveBundleOrPackage(
     __in BOOL fBundle,
     __in BOOL fPerMachine,
     __in_z LPCWSTR wzBundleOrPackageId,
-    __in_z LPCWSTR wzCacheId
+    __in_z LPCWSTR wzCacheId,
+    __in_opt LPCWSTR wzExecutableName
     );
 static HRESULT VerifyFileSize(
     __in HANDLE hFile,
@@ -1256,12 +1257,13 @@ extern "C" HRESULT CacheRemoveBaseWorkingFolder(
 extern "C" HRESULT CacheRemoveBundle(
     __in BURN_CACHE* pCache,
     __in BOOL fPerMachine,
-    __in_z LPCWSTR wzBundleCode
+    __in_z LPCWSTR wzBundleCode,
+    __in_z LPCWSTR wzExecutableName
     )
 {
     HRESULT hr = S_OK;
 
-    hr = RemoveBundleOrPackage(pCache, TRUE, fPerMachine, wzBundleCode, wzBundleCode);
+    hr = RemoveBundleOrPackage(pCache, TRUE, fPerMachine, wzBundleCode, wzBundleCode, wzExecutableName);
     ExitOnFailure(hr, "Failed to remove bundle code: %ls.", wzBundleCode);
 
 LExit:
@@ -1277,7 +1279,7 @@ extern "C" HRESULT CacheRemovePackage(
 {
     HRESULT hr = S_OK;
 
-    hr = RemoveBundleOrPackage(pCache, FALSE, fPerMachine, wzPackageId, wzCacheId);
+    hr = RemoveBundleOrPackage(pCache, FALSE, fPerMachine, wzPackageId, wzCacheId, NULL);
     ExitOnFailure(hr, "Failed to remove package id: %ls.", wzPackageId);
 
 LExit:
@@ -2254,15 +2256,34 @@ static HRESULT RemoveBundleOrPackage(
     __in BOOL fBundle,
     __in BOOL fPerMachine,
     __in_z LPCWSTR wzBundleOrPackageId,
-    __in_z LPCWSTR wzCacheId
+    __in_z LPCWSTR wzCacheId,
+    __in_opt LPCWSTR wzExecutableName
     )
 {
     HRESULT hr = S_OK;
     LPWSTR sczRootCacheDirectory = NULL;
     LPWSTR sczDirectory = NULL;
+    LPWSTR sczRunningFile = NULL;
+    BOOL fUnlinked = FALSE;
+    BOOL fNativeTempDriveDiffers = FALSE;
+    DIR_RUNNING_UNLINK_DIAGNOSTIC unlinkDiagnostic = { };
 
     hr = CacheGetCompletedPath(pCache, fPerMachine, wzCacheId, &sczDirectory);
     ExitOnFailure(hr, "Failed to calculate cache path.");
+
+    // Only one plain bundle filename opts in. Other package cache files and
+    // recursive children retain the existing removal behavior.
+    if (fBundle && wzExecutableName && *wzExecutableName &&
+        PathIsFullyQualified(sczDirectory) && !wcspbrk(wzExecutableName, L"\\/:") &&
+        L'.' != wzExecutableName[wcslen(wzExecutableName) - 1] &&
+        L' ' != wzExecutableName[wcslen(wzExecutableName) - 1])
+    {
+        hr = PathConcat(sczDirectory, wzExecutableName, &sczRunningFile);
+        if (FAILED(hr))
+        {
+            ReleaseNullStr(sczRunningFile);
+        }
+    }
 
     LogId(REPORT_STANDARD, fBundle ? MSG_UNCACHE_BUNDLE : MSG_UNCACHE_PACKAGE, wzBundleOrPackageId, sczDirectory);
 
@@ -2275,7 +2296,20 @@ static HRESULT RemoveBundleOrPackage(
             ::Sleep(FILE_OPERATION_RETRY_WAIT);
         }
 
-        hr = DirEnsureDeleteEx(sczDirectory, DIR_DELETE_FILES | DIR_DELETE_RECURSE | DIR_DELETE_SCHEDULE);
+        hr = sczRunningFile ? DirEnsureDeleteExWithRunningFile(sczDirectory, DIR_DELETE_FILES | DIR_DELETE_RECURSE | DIR_DELETE_SCHEDULE, sczRunningFile, &fUnlinked, &fNativeTempDriveDiffers, &unlinkDiagnostic) :
+                             DirEnsureDeleteEx(sczDirectory, DIR_DELETE_FILES | DIR_DELETE_RECURSE | DIR_DELETE_SCHEDULE);
+        if (fBundle)
+        {
+            // Only fixed numeric diagnostic fields and the already logged ID.
+            LogStringLine(REPORT_STANDARD, "Bundle cache unlink diagnostic for %ls: stage=%lu win32=%lu delete=%lu native-temp-relation=%lu.", wzBundleOrPackageId, unlinkDiagnostic.dwStage, unlinkDiagnostic.dwWin32Error, unlinkDiagnostic.dwInitialDeleteError, unlinkDiagnostic.dwNativeTempRelation);
+        }
+        if (fUnlinked)
+        {
+            // The bundle ID is already reported by MSG_UNCACHE_BUNDLE. This
+            // event distinguishes actual POSIX unlink from the older fallback,
+            // and reports only a volume comparison (never a temp path).
+            LogStringLine(REPORT_STANDARD, "POSIX bundle cache unlink confirmed for %ls; native temp drive volume differs: %ls.", wzBundleOrPackageId, fNativeTempDriveDiffers ? L"yes" : L"no-or-unverified");
+        }
         if (E_PATHNOTFOUND == hr)
         {
             break;
@@ -2304,6 +2338,7 @@ static HRESULT RemoveBundleOrPackage(
     }
 
 LExit:
+    ReleaseStr(sczRunningFile);
     ReleaseStr(sczDirectory);
     ReleaseStr(sczRootCacheDirectory);
 

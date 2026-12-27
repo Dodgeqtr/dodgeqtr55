@@ -32,7 +32,7 @@ namespace WixToolset.Core.Native
         {
             var exception = new Win32Exception(errorCode);
             var output = String.Join(LineSeparator, lines);
-            return new WixNativeException($"wixnative.exe failed with error code: {exception.ErrorCode} - {exception.Message} Output:{LineSeparator}{output}", exception);
+            return new WixNativeException($"wixnative.exe failed with error code: {exception.NativeErrorCode} - {exception.Message} Output:{LineSeparator}{output}", exception);
         }
     }
 }

@@ -9,5 +9,62 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
-    - name: Verify Architecture
-      run: echo "Sovereign Repository Architecture Verified"
+    - name: Validate WiX workflow contract (static; real Windows build is separate)
+      shell: python
+      run: |
+        from pathlib import Path
+        import json
+        import re
+
+        root = Path(".github/workflows")
+        build = (root / "build.yml").read_text(encoding="utf-8")
+        report = (root / "test-report.yml").read_text(encoding="utf-8")
+        template = json.loads(Path("src/internal/SetBuildNumber/global.json.pp").read_text(encoding="utf-8"))
+        name = re.search(r"^name: (.+)$", build, re.M).group(1)
+        assert f"workflows: [ '{name}' ]" in report, "Test report trigger does not match build"
+        assert Path("src/build_official.cmd").is_file(), "Missing WiX build entry point"
+        assert "RuntimeTestsEnabled: true" in build, "Runtime tests must be enabled on disposable hosted VM"
+        assert r"call src\build_official.cmd" in build, "Missing actual build command"
+        assert "runs-on: windows-2025-vs2026" in build, "Missing documented VS18 hosted image"
+        assert "RUNNER_ENVIRONMENT" in build and "github-hosted" in build, "Missing disposable VM preflight"
+        assert template["sdk"] == {"allowPrerelease": False, "version": "10.0.405", "rollForward": "latestPatch"}, "SDK template mismatch"
+        assert "dotnet-version: '10.0.405'" in build, "Hosted SDK feature band mismatch"
+        assert "Microsoft.VisualStudio.Component.VC.14.44.17.14.x86.x64" in build, "Missing toolchain preflight"
+        assert r"atlmfc\include\atlbase.h" in build and r"atlmfc\lib\x86\atls.lib" in build and r"atlmfc\lib\x64\atls.lib" in build, "Missing exact ATL checks"
+        assert "20GB" in build and "18GB" in build and "3GB" in build, "Missing measured disk preflight"
+        assert "NuGetAudit: 'true'" in build and "NuGetAuditMode: all" in build and "NuGetAuditLevel: low" in build, "Missing dependency audit settings"
+        assert "MSBUILDDISABLENODEREUSE: '1'" in build, "Missing process-local node reuse fix"
+        assert "if: " + chr(36) + "{{ github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == github.event.repository.default_branch }}" in report, "Privileged reporting must be restricted to default-branch pushes in this repository"
+        assert "timeout-minutes: 15" in build and "Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL" in build, "Missing bounded exact ATL provisioning"
+        assert "Get-AuthenticodeSignature -LiteralPath $setup" in build and "Microsoft Corporation" in build, "Missing signed installer verification"
+        assert "'modify', '--installPath', ('" + chr(34) + "' + $vs + '" + chr(34) + "'), '--add', $component, '--quiet', '--norestart', '--noUpdateInstaller'" in build, "Installer arguments broadened or changed"
+        assert "instanceId -notin $verified" in build and "Physical ATL x86/x64 headers/libraries still missing" in build, "Missing post-install validation"
+        assert "Insufficient shared disk after ATL provisioning" in build and "Insufficient separate workspace/cache disk after ATL provisioning" in build, "Missing post-install disk guard"
+        assert "$env:TEMP = $testTemp" in build and "$env:TMP = $testTemp" in build and "[IO.Path]::GetTempPath()" in build, "Missing actual test temp validation"
+        assert "22GB" in build and "5GB" in build and "Test temporary directory must use the measured NTFS runner cache volume" in build, "Missing temp capacity/filesystem checks"
+        assert "wix-synthetic-write-check.txt" in build and "Synthetic temp probe cleanup failed" in build, "Missing bounded temp write/read/delete test"
+        assert 'set "TEMP=%WIX_CI_TEST_TEMP%"' in build and 'set "TMP=%WIX_CI_TEST_TEMP%"' in build and "Build .NET Framework temp" in build, "Build child temp is not explicitly verified"
+        assert "Report build volume space after test execution" in build and '%WIX_CI_TEST_TEMP%\\*.log' in build, "Missing relocated temp logs and disk evidence"
+        assert "WIX_ORIGINAL_LOG_EXIT=%errorlevel%" in build and "test_burn_relocated_%GITHUB_RUN_ID%.zip" in build and "exit /b %WIX_RELOCATED_LOG_EXIT%" in build, "Missing independent original/relocated log archive results"
+        assert "WIX_CI_BURN_RUNTIME_TEMP" in build and "Burn runtime control requires 5 GiB free" in build, "Missing measured same-volume Burn runtime control"
+        assert "'wr-' + [Guid]::NewGuid().ToString('N').Substring(0,8)" in build and "Math]::Min(53, $testTemp.Length + 1)" in build and "verified MSI log path budget" in build, "Missing measured short same-volume runtime path budget"
+        assert "Assert-RunnerTestOwnedDirectoryAcl $originalTempFull" in build and "Assert-RunnerTestOwnedDirectoryAcl $burnRuntimeTemp" in build and "runner user profile TEMP" in build, "Missing scoped test-owned TEMP ACL validation"
+        assert "New-Item -ItemType Directory -Path $burnRuntimeTemp -ErrorAction Stop" in build and "Unexpected existing Burn runtime test temp path" in build and "TEMP ancestry must not contain reparse points" in build, "Missing collision and path redirection checks"
+        assert "test_burn_runtime_%GITHUB_RUN_ID%.zip" in build and "exit /b %WIX_BURN_RUNTIME_LOG_EXIT%" in build, "Missing independent Burn runtime log archive"
+        burn = Path("src/test/burn/test_burn.cmd").read_text(encoding="utf-8")
+        assert burn.index("msbuild -Restore TestData") < burn.index('set "TEMP=%WIX_CI_BURN_RUNTIME_TEMP%"') < burn.index("dotnet test -c"), "Burn runtime TEMP control must not change fixture builds or skip tests"
+        assert 'set "TMP=%WIX_CI_BURN_RUNTIME_TEMP%"' in burn and "Actual Burn runtime temp:" in burn and "github-hosted" in burn, "Missing hosted-only runtime TEMP verification"
+        assert burn.index("WixToolsetTest.BurnE2E.trx") < burn.index("WIX_BURN_REQUIRE_CROSS_VOLUME=1") < burn.index("WixToolsetTest.BurnE2E.CrossVolume.trx"), "Cross-volume tests must not replace the full normal runtime suite"
+        assert "Get-CimInstance Win32_LogicalDisk" in burn and "Expected distinct actual volume serials" in burn and "Both cross-volume Burn regressions must actually pass (no skips)" in burn, "Missing actual physical-volume and result-count gates"
+        verifier = Path("src/test/burn/WixTestTools/BundleVerifier.cs").read_text(encoding="utf-8")
+        assert "WIX_BURN_REQUIRE_CROSS_VOLUME" in verifier and "Cached bundle directory should also have been removed" in verifier, "Missing actual cache and temp path regression assertions"
+        assert "Cross-volume temp ancestry must not contain reparse points" in burn and "native temp drive volume differs: yes" in verifier and "VerifyCrossVolumePosixUnlinkLogged" in verifier, "Missing actual native helper and TEMP drive evidence"
+        basic = Path("src/test/burn/WixToolsetTest.BurnE2E/BasicFunctionalityTests.cs").read_text(encoding="utf-8")
+        dependency = Path("src/test/burn/WixToolsetTest.BurnE2E/DependencyTests.cs").read_text(encoding="utf-8")
+        assert "bundle.VerifyCrossVolumePosixUnlinkLogged(uninstallLogPath);" in basic and "bundleHv1.VerifyCrossVolumePosixUnlinkLogged(bundleHv2InstallLogFilePath);" in dependency, "Must require native evidence in both real fixtures"
+        assert "wix-sdk-probe-" in build and "Set-Content (Join-Path $sdkProbe 'global.json')" in build and "Set-Content global.json -Encoding" not in build, "SDK probe must not precreate repository global.json"
+        assert "0670796cbd89778eb8936cacc3e3cebaae492a72" in build and "8c7432e50072e009353ea5f2c956ccf453476f71" in build, "Missing exact authentic tag provenance"
+        assert "fetch --no-tags https://github.com/wixtoolset/wix.git" in build and "git merge-base --is-ancestor $tagCommit HEAD" in build, "Missing read-only upstream fetch or ancestry verification"
+        assert "Upstream tag object mismatch" in build and "Upstream tag peeled commit mismatch" in build, "Missing annotated tag verification"
+        assert r"call src\build_init.cmd" in build and "Generated WixToolset.Sdk version does not match authentic SomeVer PackageVersion" in build, "Missing genuine generated SDK version validation"
+        assert "$PSNativeCommandUseErrorActionPreference = $false" in build and "$tagStatus -eq 1" in build and "$tagStatus -ne 0" in build, "Expected absent tag status must be handled in scoped native check"

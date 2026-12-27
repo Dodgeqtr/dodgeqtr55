@@ -180,6 +180,36 @@ namespace WixTestTools
         {
             Assert.False(this.TryGetRegistration(out _), $"Bundle cached at '{cachedBundlePath}' should not still be registered.");
             Assert.False(File.Exists(cachedBundlePath), $"Cached bundle should have been removed from package cache at '{cachedBundlePath}'.");
+
+            if ("1" == Environment.GetEnvironmentVariable("WIX_BURN_REQUIRE_CROSS_VOLUME"))
+            {
+                var cacheRoot = Path.GetPathRoot(Path.GetFullPath(cachedBundlePath));
+                var tempRoot = Path.GetPathRoot(Path.GetFullPath(Path.GetTempPath()));
+                Assert.False(String.Equals(cacheRoot, tempRoot, StringComparison.OrdinalIgnoreCase),
+                    $"Cross-volume fixture requires distinct actual cache and temp roots: '{cachedBundlePath}' and '{Path.GetTempPath()}'.");
+                Assert.False(Directory.Exists(Path.GetDirectoryName(cachedBundlePath)),
+                    $"Cached bundle directory should also have been removed: '{cachedBundlePath}'.");
+            }
+        }
+
+        // Assert native helper evidence from the exact bundle's operation log
+        // (or its nested related-bundle log), not from global/other test logs.
+        public void VerifyCrossVolumePosixUnlinkLogged(string logPath)
+        {
+            if ("1" != Environment.GetEnvironmentVariable("WIX_BURN_REQUIRE_CROSS_VOLUME"))
+            {
+                return;
+            }
+
+            var bundleCode = this.GetBundleSymbol().BundleCode;
+            var stem = Path.GetFileNameWithoutExtension(logPath);
+            var children = Directory.EnumerateFiles(Path.GetDirectoryName(logPath), "*.log")
+                .Where(path => Path.GetFileNameWithoutExtension(path).StartsWith(stem + "_", StringComparison.OrdinalIgnoreCase));
+            var pattern = @"POSIX bundle cache unlink confirmed for (?i:" +
+                System.Text.RegularExpressions.Regex.Escape(bundleCode) +
+                @"); native temp drive volume differs: yes\.";
+            Assert.True(new[] { logPath }.Concat(children).Any(path => LogVerifier.MessageInLogFileRegex(path, pattern)),
+                "Missing successful POSIX unlink event for this bundle with distinct effective native TEMP drive volume.");
         }
 
         public void RemovePackageFromCache(string packageId)
