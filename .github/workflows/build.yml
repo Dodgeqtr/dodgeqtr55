@@ -193,9 +193,56 @@ jobs:
               $originalTempDrive.AvailableFreeSpace -lt 5GB) {
             throw 'Burn runtime control requires 5 GiB free on the original NTFS default package-cache volume.'
           }
-          $burnRuntimeTemp = Join-Path $originalTemp ('wix-burn-runtime-' + [Guid]::NewGuid().ToString('N'))
+          # The previous 90-character C: temp prefix pushed real MSI/MSP log
+          # paths to 260-282 characters (errors 87/1622). Keep the same-volume
+          # runtime control but a unique short child of the runner's own TEMP.
+          $originalTempFull = [IO.Path]::GetFullPath($originalTemp).TrimEnd([char]92)
+          $profileLocal = [IO.Path]::GetFullPath([Environment]::GetFolderPath('LocalApplicationData')).TrimEnd([char]92)
+          if (!$originalTempFull.StartsWith($profileLocal + [char]92, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Burn runtime control must use the runner user profile TEMP.'
+          }
+          $ancestor = Get-Item -LiteralPath $originalTempFull -Force
+          while ($ancestor) {
+            if ($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+              throw 'Burn runtime control TEMP ancestry must not contain reparse points.'
+            }
+            $ancestor = $ancestor.Parent
+          }
+
+          # Rely on, and verify, the runner-owned inherited ACL; never rewrite
+          # an existing directory or widen access. Non-owner identities may
+          # have read/execute permissions only.
+          $runnerSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $trustedSids = @($runnerSid, 'S-1-5-18', 'S-1-5-32-544')
+          $readMask = [int64]([System.Security.AccessControl.FileSystemRights]::ReadAndExecute -bor [System.Security.AccessControl.FileSystemRights]::Synchronize)
+          function Assert-RunnerTestOwnedDirectoryAcl([string]$path) {
+            $acl = Get-Acl -LiteralPath $path -ErrorAction Stop
+            if ($acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -notin $trustedSids) {
+              throw 'Burn test TEMP has an unexpected owner.'
+            }
+            foreach ($ace in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+              if ($ace.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and
+                  !($ace.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -and
+                  (([int64]$ace.FileSystemRights -band (-bnot $readMask)) -ne 0) -and
+                  $ace.IdentityReference.Value -notin $trustedSids) {
+                throw 'Burn test TEMP grants write or administrative access to an unexpected identity.'
+              }
+            }
+          }
+          Assert-RunnerTestOwnedDirectoryAcl $originalTempFull
+          $burnRuntimeTemp = Join-Path $originalTempFull ('wr-' + [Guid]::NewGuid().ToString('N').Substring(0,8))
+          # 53 characters (including trailing separator) was the measured D:
+          # prefix in the prior run; a shorter/equal prefix keeps MSI log budget.
+          if (($burnRuntimeTemp.Length + 1) -gt [Math]::Min(53, $testTemp.Length + 1)) {
+            throw 'Burn runtime temp prefix exceeds the verified MSI log path budget.'
+          }
           if (Test-Path -LiteralPath $burnRuntimeTemp) { throw 'Unexpected existing Burn runtime test temp path.' }
-          New-Item -ItemType Directory -Path $burnRuntimeTemp | Out-Null
+          New-Item -ItemType Directory -Path $burnRuntimeTemp -ErrorAction Stop | Out-Null
+          $createdTemp = Get-Item -LiteralPath $burnRuntimeTemp -Force
+          if (!$createdTemp.PSIsContainer -or ($createdTemp.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'New Burn runtime temp is not an ordinary directory.'
+          }
+          Assert-RunnerTestOwnedDirectoryAcl $burnRuntimeTemp
           "WIX_CI_BURN_RUNTIME_TEMP=$burnRuntimeTemp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Write-Host ("Burn runtime control temp {0} on {1}: {2:N1} GiB free" -f $burnRuntimeTemp, $originalTempDrive.Name, ($originalTempDrive.AvailableFreeSpace / 1GB))
 

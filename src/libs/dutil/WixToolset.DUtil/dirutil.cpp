@@ -162,9 +162,193 @@ extern "C" HRESULT DAPI DirEnsureDelete(
  DirEnsureDeleteEx - removes an entire directory structure
 
 *******************************************************************/
+// Read only volume metadata at the actual native TEMP drive root. Do not
+// log or traverse the temporary directory path itself. In the hosted fixture,
+// path ancestry and volume serials are also independently verified.
+static BOOL NativeTempDriveDiffers(
+    __in_z LPCWSTR wzTempDirectory,
+    __in DWORD dwSourceVolumeSerial
+    )
+{
+    LPCWSTR wzTemp = wzTempDirectory;
+    WCHAR wzTempRoot[] = L"X:\\";
+    WCHAR wzFileSystem[16] = { };
+    DWORD dwTempSerial = 0;
+
+    if (0 == wcsncmp(wzTemp, L"\\\\?\\", 4))
+    {
+        wzTemp += 4;
+    }
+
+    if (wcslen(wzTemp) < 3 ||
+        !((wzTemp[0] >= L'A' && wzTemp[0] <= L'Z') || (wzTemp[0] >= L'a' && wzTemp[0] <= L'z')) ||
+        L':' != wzTemp[1] || L'\\' != wzTemp[2])
+    {
+        return FALSE;
+    }
+
+    wzTempRoot[0] = wzTemp[0];
+    return DRIVE_FIXED == ::GetDriveTypeW(wzTempRoot) &&
+           ::GetVolumeInformationW(wzTempRoot, NULL, 0, &dwTempSerial, NULL, NULL, wzFileSystem, countof(wzFileSystem)) &&
+           0 == wcscmp(wzFileSystem, L"NTFS") && dwSourceVolumeSerial != dwTempSerial;
+}
+
+
+// The public Win32 disposition API can unlink a mapped executable's name
+// without copying it to a temporary path. Resolve at runtime for older OSes.
+// Only use for the explicitly nominated cached bundle image after DeleteFileW.
+static BOOL TryUnlinkRunningFile(
+    __in_z LPCWSTR wzPath,
+    __in_z LPCWSTR wzTempDirectory,
+    __out BOOL* pfNativeTempDriveDiffers
+    )
+{
+    typedef DWORD (WINAPI* PFN_GETFINALPATHNAMEBYHANDLEW)(HANDLE, LPWSTR, DWORD, DWORD);
+    typedef BOOL (WINAPI* PFN_SETFILEINFORMATIONBYHANDLE)(HANDLE, INT, LPVOID, DWORD);
+
+    // FileDispositionInfoEx (21) uses FILE_DISPOSITION_INFO_EX, one DWORD.
+    // Use its documented ABI because DUtil's older target headers may not expose it.
+    const INT fileDispositionInfoEx = 21;
+    DWORD dwDispositionFlags = 0x00000001 | 0x00000002; // DELETE | POSIX_SEMANTICS (no read-only override).
+    BOOL fUnlinked = FALSE;
+    HMODULE hKernel = ::GetModuleHandleW(L"kernel32.dll");
+    PFN_GETFINALPATHNAMEBYHANDLEW pfnGetFinalPath = NULL;
+    PFN_SETFILEINFORMATIONBYHANDLE pfnSetFileInformation = NULL;
+    HANDLE hFile = INVALID_HANDLE_VALUE;
+    BY_HANDLE_FILE_INFORMATION info = { };
+    LPWSTR sczFinalPath = NULL;
+    LPWSTR sczExpected = NULL;
+    DWORD cch = 0;
+    DWORD cchActual = 0;
+    DWORD dwVolumeSerial = 0;
+    WCHAR wzLocalRoot[] = L"X:\\";
+    WCHAR wzFileSystem[16] = { };
+
+    *pfNativeTempDriveDiffers = FALSE;
+
+    if (!hKernel)
+    {
+        goto LExit;
+    }
+
+    pfnGetFinalPath = reinterpret_cast<PFN_GETFINALPATHNAMEBYHANDLEW>(::GetProcAddress(hKernel, "GetFinalPathNameByHandleW"));
+    pfnSetFileInformation = reinterpret_cast<PFN_SETFILEINFORMATIONBYHANDLE>(::GetProcAddress(hKernel, "SetFileInformationByHandle"));
+    if (!pfnGetFinalPath || !pfnSetFileInformation)
+    {
+        goto LExit;
+    }
+
+    // Preserve the literal path (including case), only adding the extended
+    // path prefix. Do not canonicalize away dots, spaces, or parent segments.
+    // Restrict to a local DOS path, not a device or UNC path.
+    if (FAILED(StrAllocString(&sczExpected, wzPath, 0)) ||
+        FAILED(PathPrefix(&sczExpected, 0, PATH_PREFIX_SHORT_PATHS | PATH_PREFIX_EXPECT_FULLY_QUALIFIED)) ||
+        wcslen(sczExpected) < 8 || 0 != wcsncmp(sczExpected, L"\\\\?\\", 4) ||
+        !((sczExpected[4] >= L'A' && sczExpected[4] <= L'Z') ||
+          (sczExpected[4] >= L'a' && sczExpected[4] <= L'z')) ||
+        L':' != sczExpected[5] || L'\\' != sczExpected[6])
+    {
+        goto LExit;
+    }
+
+    // Open the actual link, not the target of a final-component reparse point.
+    // Pin the checked image against new write/delete opens until unlink is
+    // complete; existing conflicting handles leave the old fallback available.
+    hFile = ::CreateFileW(sczExpected, DELETE | FILE_READ_ATTRIBUTES,
+                         FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                         FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (INVALID_HANDLE_VALUE == hFile ||
+        FILE_TYPE_DISK != ::GetFileType(hFile) ||
+        !::GetFileInformationByHandle(hFile, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+        1 != info.nNumberOfLinks)
+    {
+        goto LExit;
+    }
+
+    // Compare the resolved path to reject unexpected parent junctions. This
+    // check never authorizes a second path open, move, or ACL modification.
+    cch = pfnGetFinalPath(hFile, NULL, 0, 0); // FILE_NAME_NORMALIZED | VOLUME_NAME_DOS
+    if (!cch || cch > 32768 || FAILED(StrAlloc(&sczFinalPath, cch)))
+    {
+        goto LExit;
+    }
+
+    cchActual = pfnGetFinalPath(hFile, sczFinalPath, cch, 0);
+    if (!cchActual || cchActual >= cch || 0 != wcscmp(sczExpected, sczFinalPath))
+    {
+        goto LExit;
+    }
+
+    // Limit the new path to local NTFS volumes. Reject network paths and
+    // mount-point ambiguity rather than broadening the cleanup behavior.
+    wzLocalRoot[0] = sczExpected[4];
+    if (DRIVE_FIXED != ::GetDriveTypeW(wzLocalRoot) ||
+        !::GetVolumeInformationW(wzLocalRoot, NULL, 0, &dwVolumeSerial, NULL, NULL, wzFileSystem, countof(wzFileSystem)) ||
+        info.dwVolumeSerialNumber != dwVolumeSerial || 0 != wcscmp(wzFileSystem, L"NTFS"))
+    {
+        goto LExit;
+    }
+
+    // The existing ACL still controls DELETE access. POSIX semantics remove
+    // this link on close while an already executing image can finish.
+    if (pfnSetFileInformation(hFile, fileDispositionInfoEx, &dwDispositionFlags, static_cast<DWORD>(sizeof(dwDispositionFlags))))
+    {
+        fUnlinked = ::CloseHandle(hFile);
+        hFile = INVALID_HANDLE_VALUE;
+        if (fUnlinked)
+        {
+            *pfNativeTempDriveDiffers = NativeTempDriveDiffers(wzTempDirectory, info.dwVolumeSerialNumber);
+        }
+    }
+
+LExit:
+    // Unsupported file systems/versions or denied access retain the historical
+    // rename/reboot fallback (no new destination is ever constructed here).
+    ReleaseFileHandle(hFile);
+    ReleaseStr(sczExpected);
+    ReleaseStr(sczFinalPath);
+    return fUnlinked;
+}
+
+
+static HRESULT DirEnsureDeleteInternal(
+    __in_z LPCWSTR wzPath,
+    __in DWORD dwFlags,
+    __in_opt LPCWSTR wzRunningFile,
+    __out_opt BOOL* pfUnlinked,
+    __out_opt BOOL* pfNativeTempDriveDiffers
+    );
+
 extern "C" HRESULT DAPI DirEnsureDeleteEx(
     __in_z LPCWSTR wzPath,
     __in DWORD dwFlags
+    )
+{
+    return DirEnsureDeleteInternal(wzPath, dwFlags, NULL, NULL, NULL);
+}
+
+
+extern "C" HRESULT DAPI DirEnsureDeleteExWithRunningFile(
+    __in_z LPCWSTR wzPath,
+    __in DWORD dwFlags,
+    __in_z LPCWSTR wzRunningFile,
+    __out BOOL* pfUnlinked,
+    __out BOOL* pfNativeTempDriveDiffers
+    )
+{
+    *pfUnlinked = FALSE;
+    *pfNativeTempDriveDiffers = FALSE;
+    return DirEnsureDeleteInternal(wzPath, dwFlags, wzRunningFile, pfUnlinked, pfNativeTempDriveDiffers);
+}
+
+
+static HRESULT DirEnsureDeleteInternal(
+    __in_z LPCWSTR wzPath,
+    __in DWORD dwFlags,
+    __in_opt LPCWSTR wzRunningFile,
+    __out_opt BOOL* pfUnlinked,
+    __out_opt BOOL* pfNativeTempDriveDiffers
     )
 {
     Assert(wzPath && *wzPath);
@@ -268,6 +452,16 @@ extern "C" HRESULT DAPI DirEnsureDeleteEx(
                     {
                         if (fScheduleDelete)
                         {
+                            // The exact nominated direct-child image may use
+                            // modern unlink. Recursive calls do not opt in.
+                            if (wzRunningFile && pfUnlinked && pfNativeTempDriveDiffers &&
+                                0 == wcscmp(wzRunningFile, sczDelete) &&
+                                TryUnlinkRunningFile(sczDelete, sczTempDirectory, pfNativeTempDriveDiffers))
+                            {
+                                *pfUnlinked = TRUE;
+                                continue;
+                            }
+
                             hr = PathGetTempFileName(sczTempDirectory, L"DEL", 0, &sczTempPath);
                             DirExitOnFailure(hr, "Failed to get temp file to move to.");
 

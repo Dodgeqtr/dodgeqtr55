@@ -249,7 +249,8 @@ HRESULT CacheRemoveBaseWorkingFolder(
 HRESULT CacheRemoveBundle(
     __in BURN_CACHE* pCache,
     __in BOOL fPerMachine,
-    __in_z LPCWSTR wzPackageId
+    __in_z LPCWSTR wzBundleCode,
+    __in_z LPCWSTR wzExecutableName
     );
 HRESULT CacheRemovePackage(
     __in BURN_CACHE* pCache,

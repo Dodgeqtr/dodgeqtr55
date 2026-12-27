@@ -39,6 +39,16 @@ HRESULT DAPI DirEnsureDeleteEx(
     __in DWORD dwFlags
     );
 
+// Same deletion contract, with a modern unlink fallback for one exact
+// direct-child cached running file.
+HRESULT DAPI DirEnsureDeleteExWithRunningFile(
+    __in_z LPCWSTR wzPath,
+    __in DWORD dwFlags,
+    __in_z LPCWSTR wzRunningFile,
+    __out BOOL* pfUnlinked,
+    __out BOOL* pfNativeTempDriveDiffers
+    );
+
 DWORD DAPI DirDeleteEmptyDirectoriesToRoot(
     __in_z LPCWSTR wzPath,
     __in DWORD dwFlags
